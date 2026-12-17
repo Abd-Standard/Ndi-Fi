@@ -55,7 +55,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build Docker image
-        run: docker build -f Dockerfile.stellar -t ndi-fi-stellar .
+        run: docker build -f ../Dockerfile.stellar -t ndi-fi-stellar ..
 
 
       - name: cargo fmt --check
