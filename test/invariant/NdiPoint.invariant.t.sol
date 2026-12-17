@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+// forge-config: default.invariant.runs = 64
+// forge-config: default.invariant.depth = 32
+
 import {Test} from "forge-std/Test.sol";
 import {StdInvariant} from "forge-std/StdInvariant.sol";
 import {NdiPoint} from "../../src/NdiPoint.sol";

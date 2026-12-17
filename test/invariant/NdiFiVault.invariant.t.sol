@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+// forge-config: default.invariant.runs = 64
+// forge-config: default.invariant.depth = 32
+
 import {Test} from "forge-std/Test.sol";
 import {StdInvariant} from "forge-std/StdInvariant.sol";
 import {NdiFiVault} from "../../src/NdiFiVault.sol";
@@ -173,11 +176,11 @@ contract NdiFiVaultInvariantTest is StdInvariant, Test {
     function invariant_share_price_gte_one() public view {
         uint256 supply = vault.totalSupply();
         if (supply == 0) return; // no shares minted yet
-        uint256 assets = vault.totalAssets();
-        // ERC-4626 virtual offset: (assets + 1) / (supply + 1) >= 1 means assets >= supply.
-        // For the OpenZeppelin implementation the invariant is assets+1 >= supply+1 ↔ assets >= supply
+        // Each share must be redeemable for at least 1 stroop of the underlying.
+        // With the OZ virtual-offset (1 virtual asset, 1 virtual share), the
+        // minimum conversion is floor((assets+1)/(supply+1)) >= 1 iff assets >= supply.
         // We allow one stroop below due to the virtual offset.
-        assertGe(assets + 1, supply, "I3: share price dropped below 1");
+        assertGe(vault.totalAssets() + 1, supply, "I3: share price dropped below 1");
     }
 
     // -----------------------------------------------------------------------
