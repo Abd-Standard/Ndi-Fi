@@ -498,3 +498,330 @@ fn second_depositor_gets_fair_shares_after_interest() {
     let shares = s.vault.deposit(&(110 * UNIT), &late, &late, &late);
     assert!(shares > 99 * UNIT && shares <= 100 * UNIT);
 }
+
+// -------------------------------------------------------------------------
+// Issue #3: negative amounts
+// -------------------------------------------------------------------------
+
+#[test]
+fn negative_amounts_rejected_deposit() {
+    let s = setup();
+    let u = &s.user;
+    assert_eq!(
+        s.vault.try_deposit(&(-1), u, u, u),
+        Err(Ok(err(LendingError::InvalidAmount)))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_mint() {
+    let s = setup();
+    let u = &s.user;
+    assert_eq!(
+        s.vault.try_mint(&(-1), u, u, u),
+        Err(Ok(err(LendingError::InvalidAmount)))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_withdraw() {
+    let s = setup();
+    let u = &s.user;
+    assert_eq!(
+        s.vault.try_withdraw(&(-1), u, u, u),
+        Err(Ok(err(LendingError::InvalidAmount)))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_redeem() {
+    let s = setup();
+    let u = &s.user;
+    assert_eq!(
+        s.vault.try_redeem(&(-1), u, u, u),
+        Err(Ok(err(LendingError::InvalidAmount)))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_borrow() {
+    let s = setup();
+    deposit(&s, 1_000 * UNIT);
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+    assert_eq!(
+        s.vault.try_borrow(&(-1)),
+        Err(Ok(LendingError::InvalidAmount))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_repay() {
+    let s = setup();
+    deposit(&s, 1_000 * UNIT);
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+    s.vault.borrow(&(100 * UNIT));
+    assert_eq!(
+        s.vault.try_repay(&s.borrower, &(-1)),
+        Err(Ok(LendingError::InvalidAmount))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_set_deposit_cap() {
+    let s = setup();
+    // set_deposit_cap requires > 0, so negative and zero both fail.
+    assert_eq!(
+        s.vault.try_set_deposit_cap(&(-1)),
+        Err(Ok(LendingError::InvalidCap))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_set_interest_rate() {
+    let s = setup();
+    assert_eq!(
+        s.vault.try_set_interest_rate(&(-1)),
+        Err(Ok(LendingError::InvalidRate))
+    );
+}
+
+// -------------------------------------------------------------------------
+// Issue #5: deposits through an asset allowance (operator != from)
+// -------------------------------------------------------------------------
+
+#[test]
+fn deposit_through_operator_with_allowance() {
+    let s = setup();
+    let operator = Address::generate(&s.e);
+    let receiver = Address::generate(&s.e);
+
+    // `from` approves `operator` on the asset.
+    let ledger = s.e.ledger().sequence();
+    s.asset.approve(&s.user, &operator, &(500 * UNIT), &(ledger + 100));
+
+    // Operator deposits on behalf of `from`; shares go to `receiver`.
+    let shares = s
+        .vault
+        .deposit(&(500 * UNIT), &receiver, &s.user, &operator);
+    assert_eq!(shares, 500 * UNIT);
+    assert_eq!(s.vault.balance(&receiver), 500 * UNIT);
+    assert_eq!(s.vault.balance(&s.user), 0);
+    assert_eq!(s.asset.balance(&s.user), 9_500 * UNIT);
+    // Allowance was consumed.
+    assert_eq!(s.asset.allowance(&s.user, &operator), 0);
+}
+
+#[test]
+fn deposit_through_operator_without_allowance_fails() {
+    let s = setup();
+    let operator = Address::generate(&s.e);
+    let receiver = Address::generate(&s.e);
+
+    // No allowance given to operator — the SAC transfer_from should fail.
+    assert!(s
+        .vault
+        .try_deposit(&(100 * UNIT), &receiver, &s.user, &operator)
+        .is_err());
+    assert_eq!(s.vault.balance(&receiver), 0);
+}
+
+#[test]
+fn mint_through_operator_with_allowance() {
+    let s = setup();
+    let operator = Address::generate(&s.e);
+    let receiver = Address::generate(&s.e);
+
+    // Need a little extra for the rounding-up in mint.
+    let ledger = s.e.ledger().sequence();
+    s.asset.approve(&s.user, &operator, &(300 * UNIT), &(ledger + 100));
+
+    // Mint exactly 300 shares; because share price is 1:1 initially, 300 assets are pulled.
+    let assets_paid = s.vault.mint(&(300 * UNIT), &receiver, &s.user, &operator);
+    assert_eq!(assets_paid, 300 * UNIT);
+    assert_eq!(s.vault.balance(&receiver), 300 * UNIT);
+}
+
+// -------------------------------------------------------------------------
+// Issue #6: assert every custom event
+// -------------------------------------------------------------------------
+
+#[test]
+fn borrower_updated_event_emitted() {
+    let s = setup();
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+
+    let expected = crate::BorrowerUpdated {
+        old_borrower: None,
+        new_borrower: Some(s.borrower.clone()),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+#[test]
+fn deposit_cap_updated_event_emitted() {
+    let s = setup();
+    let new_cap = 50_000 * UNIT;
+    s.vault.set_deposit_cap(&new_cap);
+
+    let expected = crate::DepositCapUpdated {
+        old_cap: CAP,
+        new_cap,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+#[test]
+fn interest_rate_updated_event_emitted() {
+    let s = setup();
+    let new_rate = 500_000_i128;
+    s.vault.set_interest_rate(&new_rate);
+
+    let expected = crate::InterestRateUpdated {
+        old_rate: RATE,
+        new_rate,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+#[test]
+fn emergency_withdrawn_event_emitted() {
+    let s = setup();
+    deposit(&s, 200 * UNIT);
+    s.vault.pause(&s.owner);
+    let safe = Address::generate(&s.e);
+    s.vault.emergency_withdraw(&safe);
+
+    let expected = crate::EmergencyWithdrawn {
+        to: safe,
+        amount: 200 * UNIT,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+// -------------------------------------------------------------------------
+// Invariant tests (run with --include-ignored invariant)
+// -------------------------------------------------------------------------
+
+/// Invariant: total_assets >= idle liquidity (debt is always non-negative).
+#[test]
+#[ignore = "invariant"]
+fn invariant_total_assets_gte_liquidity() {
+    let s = setup();
+    deposit(&s, 1_000 * UNIT);
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+    s.vault.borrow(&(300 * UNIT));
+
+    // After various time steps, total_assets must be >= available_liquidity.
+    for _ in 0..5 {
+        advance(&s, SECONDS_PER_YEAR / 5);
+        assert!(
+            s.vault.total_assets() >= s.vault.available_liquidity(),
+            "total_assets fell below liquidity"
+        );
+    }
+}
+
+/// Invariant: share price (assets-per-share) is non-decreasing after interest
+/// accrues and is repaid.
+#[test]
+#[ignore = "invariant"]
+fn invariant_share_price_non_decreasing() {
+    let s = setup();
+    deposit(&s, 1_000 * UNIT);
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+    s.vault.borrow(&(500 * UNIT));
+
+    // `convert_to_assets(UNIT)` gives the price of one share.
+    let price_before = s.vault.convert_to_assets(UNIT);
+
+    advance(&s, SECONDS_PER_YEAR);
+    let price_after_accrual = s.vault.convert_to_assets(UNIT);
+    assert!(
+        price_after_accrual >= price_before,
+        "share price dropped after interest"
+    );
+
+    s.vault.repay(&s.borrower, &(10_000 * UNIT)); // repay more than debt → capped
+    let price_after_repay = s.vault.convert_to_assets(UNIT);
+    assert!(
+        price_after_repay >= price_after_accrual,
+        "share price dropped after repayment"
+    );
+}
+
+/// Invariant: a deposit followed immediately by a full redeem returns at most
+/// the deposited amount (no value extracted in one tx), modulo virtual-share rounding.
+#[test]
+#[ignore = "invariant"]
+fn invariant_deposit_redeem_no_value_extraction() {
+    let s = setup();
+    let amount = 1_000 * UNIT;
+    let shares = deposit(&s, amount);
+
+    let returned = s.vault.redeem(&shares, &s.user, &s.user, &s.user);
+    // Should get back at most the deposited amount (virtual share rounding takes 1 stroop max).
+    assert!(
+        returned <= amount,
+        "redeem returned more than deposited: {returned} > {amount}"
+    );
+    assert!(
+        returned >= amount - 1,
+        "redeem lost too much: {returned} < {amount} - 1"
+    );
+}
+
+/// Invariant: sum of all redeemable assets never exceeds total_assets.
+#[test]
+#[ignore = "invariant"]
+fn invariant_sum_redeemable_lte_total_assets() {
+    let s = setup();
+    let late = Address::generate(&s.e);
+    s.asset_admin.mint(&late, &(500 * UNIT));
+
+    deposit(&s, 1_000 * UNIT);
+    s.vault.deposit(&(500 * UNIT), &late, &late, &late);
+
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+    s.vault.borrow(&(400 * UNIT));
+
+    advance(&s, SECONDS_PER_YEAR / 2);
+
+    let user_shares = s.vault.balance(&s.user);
+    let late_shares = s.vault.balance(&late);
+    let redeemable_user = s.vault.convert_to_assets(user_shares);
+    let redeemable_late = s.vault.convert_to_assets(late_shares);
+    let total = s.vault.total_assets();
+
+    assert!(
+        redeemable_user + redeemable_late <= total + 2, // +2 for rounding on each
+        "sum of redeemable assets exceeds total_assets"
+    );
+}
+
+/// Invariant: utilization is always in [0, RATE_SCALE].
+#[test]
+#[ignore = "invariant"]
+fn invariant_utilization_in_range() {
+    let s = setup();
+    // No deposits yet.
+    assert_eq!(s.vault.utilization(), 0);
+
+    deposit(&s, 1_000 * UNIT);
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+
+    for borrow_amount in [1 * UNIT, 100 * UNIT, 500 * UNIT, 999 * UNIT] {
+        // Reset: repay any existing debt first.
+        let debt = s.vault.total_debt();
+        if debt > 0 {
+            s.vault.repay(&s.borrower, &debt);
+        }
+        s.vault.borrow(&borrow_amount);
+        let u = s.vault.utilization();
+        let rate_scale = crate::interest::RATE_SCALE;
+        assert!(u >= 0 && u <= rate_scale, "utilization {u} out of range");
+    }
+}

@@ -426,3 +426,183 @@ fn stakers_earn_independently() {
     assert_eq!(s.staking.pending_rewards(&late), 100 * UNIT);
     assert_eq!(s.staking.total_staked(), 3_000 * UNIT);
 }
+
+// -------------------------------------------------------------------------
+// Issue #3: negative amounts
+// -------------------------------------------------------------------------
+
+#[test]
+fn negative_amount_stake_rejected() {
+    let s = setup();
+    assert_eq!(
+        s.staking.try_stake(&s.user, &(-1)),
+        Err(Ok(StakingError::InvalidAmount))
+    );
+}
+
+#[test]
+fn negative_amount_fund_rewards_rejected() {
+    let s = setup();
+    assert_eq!(
+        s.staking.try_fund_rewards(&s.owner, &(-1)),
+        Err(Ok(StakingError::InvalidAmount))
+    );
+}
+
+// -------------------------------------------------------------------------
+// Issue #6: assert every custom event
+// -------------------------------------------------------------------------
+
+#[test]
+fn unstake_requested_event_emitted() {
+    let s = setup();
+    s.staking.stake(&s.user, &(1_000 * UNIT));
+    advance(&s, SECONDS_PER_YEAR);
+
+    let available_at = s.staking.request_unstake(&s.user);
+
+    // The event must carry the user, the staked amount and the available_at timestamp.
+    let expected = crate::UnstakeRequested {
+        user: s.user.clone(),
+        amount: 1_000 * UNIT,
+        available_at,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+#[test]
+fn rewards_funded_event_emitted() {
+    let s = setup();
+    fund(&s, 500 * UNIT);
+
+    let expected = crate::RewardsFunded {
+        from: s.owner.clone(),
+        amount: 500 * UNIT,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+// -------------------------------------------------------------------------
+// Invariant tests (run with --include-ignored invariant)
+// -------------------------------------------------------------------------
+
+/// Invariant: total_staked always equals the sum of all individual stakes,
+/// and the staking contract's LP balance matches total_staked.
+#[test]
+#[ignore = "invariant"]
+fn invariant_total_staked_matches_lp_balance() {
+    let s = setup();
+    fund(&s, 10_000 * UNIT);
+
+    let users: std::vec::Vec<Address> = (0..5).map(|_| Address::generate(&s.e)).collect();
+    let amounts: [i128; 5] = [MIN, MIN * 2, MIN * 5, MIN * 10, MIN * 20];
+
+    // Mint LP tokens for each user and stake.
+    for (user, &amount) in users.iter().zip(amounts.iter()) {
+        StellarAssetClient::new(&s.e, &s.lp.address).mint(user, &amount);
+        s.staking.stake(user, &amount);
+    }
+
+    let expected_total: i128 = amounts.iter().sum();
+    assert_eq!(s.staking.total_staked(), expected_total);
+    assert_eq!(s.lp.balance(&s.id), expected_total);
+
+    // After each unstake total_staked drops by the right amount.
+    for user in users.iter() {
+        s.staking.request_unstake(user);
+    }
+    advance(&s, COOLDOWN + 1);
+    let mut remaining = expected_total;
+    for (user, &amount) in users.iter().zip(amounts.iter()) {
+        s.staking.unstake(user);
+        remaining -= amount;
+        assert_eq!(s.staking.total_staked(), remaining);
+        assert_eq!(s.lp.balance(&s.id), remaining);
+    }
+    assert_eq!(s.staking.total_staked(), 0);
+}
+
+/// Invariant: rewards paid out can never exceed the funded pool.
+#[test]
+#[ignore = "invariant"]
+fn invariant_rewards_never_exceed_pool() {
+    let s = setup();
+    // Fund a small pool: 100 UNIT.
+    let pool = 100 * UNIT;
+    fund(&s, pool);
+
+    let user = &s.user;
+    // Stake MAX (10,000 UNIT) at 10% APR.
+    // After 1 year: 10,000 * 10% = 1,000 UNIT pending — 10× the pool.
+    s.staking.stake(user, &MAX);
+    advance(&s, SECONDS_PER_YEAR);
+
+    // The pending reward exceeds the pool; claim fails rather than over-drawing.
+    let pending = s.staking.pending_rewards(user);
+    assert!(pending > pool, "test expects rewards to exceed pool, got pending={pending} pool={pool}");
+    assert_eq!(
+        s.staking.try_claim(user),
+        Err(Ok(StakingError::InsufficientRewardPool))
+    );
+    // Pool is unchanged.
+    assert_eq!(s.staking.reward_pool(), pool);
+}
+
+/// Invariant: emergency_withdraw always returns the full staked principal,
+/// even when rewards are not payable.
+#[test]
+#[ignore = "invariant"]
+fn invariant_emergency_withdraw_always_returns_principal() {
+    let s = setup();
+    // No reward pool funded — rewards would not be payable via claim.
+    s.staking.stake(&s.user, &(1_000 * UNIT));
+    advance(&s, SECONDS_PER_YEAR);
+
+    let lp_before = s.lp.balance(&s.user);
+    let returned = s.staking.emergency_withdraw(&s.user);
+
+    assert_eq!(returned, 1_000 * UNIT);
+    assert_eq!(s.lp.balance(&s.user), lp_before + 1_000 * UNIT);
+    assert_eq!(s.staking.total_staked(), 0);
+    assert_eq!(s.staking.get_stake(&s.user), None);
+}
+
+/// Invariant: accrued_rewards is monotonically non-decreasing with time.
+#[test]
+#[ignore = "invariant"]
+fn invariant_rewards_are_monotone_in_time() {
+    let s = setup();
+    s.staking.stake(&s.user, &(1_000 * UNIT));
+
+    let mut prev = 0_i128;
+    for step in [1_000_u64, 86_400, 86_400 * 30, SECONDS_PER_YEAR] {
+        advance(&s, step);
+        let pending = s.staking.pending_rewards(&s.user);
+        assert!(pending >= prev, "rewards decreased over time");
+        prev = pending;
+    }
+}
+
+/// Invariant: a user who stakes then emergency-withdraws immediately gets their
+/// principal back and the total_staked returns to zero.
+#[test]
+#[ignore = "invariant"]
+fn invariant_stake_emergency_roundtrip() {
+    let s = setup();
+    for amount in [MIN, MIN * 10, MAX] {
+        // Fresh user each round.
+        let user = Address::generate(&s.e);
+        StellarAssetClient::new(&s.e, &s.lp.address).mint(&user, &amount);
+
+        let total_before = s.staking.total_staked();
+        s.staking.stake(&user, &amount);
+        assert_eq!(s.staking.total_staked(), total_before + amount);
+
+        s.staking.emergency_withdraw(&user);
+        assert_eq!(s.staking.total_staked(), total_before);
+        assert_eq!(s.lp.balance(&user), amount);
+        assert_eq!(s.staking.get_stake(&user), None);
+    }
+}

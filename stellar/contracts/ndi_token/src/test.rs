@@ -7,7 +7,8 @@ use soroban_sdk::{
 };
 
 use crate::{
-    NdiToken, NdiTokenClient, RewardDistributed, TokenError, DECIMALS, INITIAL_SUPPLY, MAX_SUPPLY,
+    NdiToken, NdiTokenClient, RewardDistributed, TokenError, TokensRecovered, DECIMALS,
+    INITIAL_SUPPLY, MAX_SUPPLY,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -270,4 +271,250 @@ fn ownership_transfer_two_step() {
     s.token.transfer_ownership(&new_owner, &(ledger + 100));
     s.token.accept_ownership();
     assert_eq!(s.token.get_owner(), Some(new_owner));
+}
+
+// -------------------------------------------------------------------------
+// Issue #2: burn_from and expired allowances
+// -------------------------------------------------------------------------
+
+#[test]
+fn burn_from_with_enough_allowance() {
+    let s = setup();
+    let spender = Address::generate(&s.e);
+    let ledger = s.e.ledger().sequence();
+    // Transfer some tokens to owner so they have a balance to burn.
+    // Owner already has INITIAL_SUPPLY; approve spender on that balance.
+    s.token.approve(&s.owner, &spender, &(500 * UNIT), &(ledger + 100));
+    s.token.burn_from(&spender, &s.owner, &(500 * UNIT));
+    assert_eq!(s.token.total_supply(), INITIAL_SUPPLY - 500 * UNIT);
+    assert_eq!(s.token.balance(&s.owner), INITIAL_SUPPLY - 500 * UNIT);
+    assert_eq!(s.token.allowance(&s.owner, &spender), 0);
+}
+
+#[test]
+fn burn_from_above_allowance_fails() {
+    let s = setup();
+    let spender = Address::generate(&s.e);
+    let ledger = s.e.ledger().sequence();
+    s.token.approve(&s.owner, &spender, &(100 * UNIT), &(ledger + 100));
+    // Attempting to burn more than the allowance must fail.
+    assert!(s
+        .token
+        .try_burn_from(&spender, &s.owner, &(101 * UNIT))
+        .is_err());
+    assert_eq!(s.token.balance(&s.owner), INITIAL_SUPPLY);
+}
+
+#[test]
+fn transfer_from_fails_after_allowance_expiry() {
+    let s = setup();
+    let spender = Address::generate(&s.e);
+    let receiver = Address::generate(&s.e);
+    let now = s.e.ledger().sequence();
+    // Allow until ledger `now + 5`.
+    s.token.approve(&s.owner, &spender, &(100 * UNIT), &(now + 5));
+    // Advance past expiry.
+    s.e.ledger().set_sequence_number(now + 6);
+    assert!(s
+        .token
+        .try_transfer_from(&spender, &s.owner, &receiver, &(1 * UNIT))
+        .is_err());
+    assert_eq!(s.token.balance(&receiver), 0);
+}
+
+#[test]
+fn burn_from_blocked_while_paused() {
+    let s = setup();
+    let spender = Address::generate(&s.e);
+    let ledger = s.e.ledger().sequence();
+    s.token.approve(&s.owner, &spender, &(100 * UNIT), &(ledger + 100));
+    s.token.pause(&s.owner);
+    assert!(s.token.paused());
+    // burn_from should fail when paused.
+    assert!(s
+        .token
+        .try_burn_from(&spender, &s.owner, &(50 * UNIT))
+        .is_err());
+    // Supply is unchanged.
+    assert_eq!(s.token.total_supply(), INITIAL_SUPPLY);
+}
+
+// -------------------------------------------------------------------------
+// Issue #3: negative amounts
+// -------------------------------------------------------------------------
+
+#[test]
+fn negative_amounts_rejected_mint() {
+    let s = setup();
+    let user = Address::generate(&s.e);
+    assert_eq!(
+        s.token.try_mint(&user, &(-1)),
+        Err(Ok(TokenError::InvalidAmount))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_distribute_reward() {
+    let s = setup();
+    let user = Address::generate(&s.e);
+    let reason = String::from_str(&s.e, "x");
+    assert_eq!(
+        s.token.try_distribute_reward(&user, &(-1), &reason),
+        Err(Ok(TokenError::InvalidAmount))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_distribute_rewards_batch() {
+    let s = setup();
+    let user = Address::generate(&s.e);
+    let reason = String::from_str(&s.e, "x");
+    assert_eq!(
+        s.token
+            .try_distribute_rewards(&vec![&s.e, user.clone()], &vec![&s.e, -1_i128], &reason),
+        Err(Ok(TokenError::InvalidAmount))
+    );
+}
+
+#[test]
+fn negative_amounts_rejected_recover_tokens() {
+    let s = setup();
+    let sac_admin = Address::generate(&s.e);
+    let foreign = s.e.register_stellar_asset_contract_v2(sac_admin);
+    let to = Address::generate(&s.e);
+    assert_eq!(
+        s.token.try_recover_tokens(&foreign.address(), &to, &(-1)),
+        Err(Ok(TokenError::InvalidAmount))
+    );
+}
+
+// -------------------------------------------------------------------------
+// Issue #6: assert every custom event
+// -------------------------------------------------------------------------
+
+#[test]
+fn tokens_recovered_event_emitted() {
+    let s = setup();
+    let sac_admin = Address::generate(&s.e);
+    let foreign = s.e.register_stellar_asset_contract_v2(sac_admin);
+    StellarAssetClient::new(&s.e, &foreign.address()).mint(&s.id, &500);
+    let to = Address::generate(&s.e);
+
+    s.token.recover_tokens(&foreign.address(), &to, &500);
+
+    let expected = TokensRecovered {
+        token: foreign.address(),
+        to,
+        amount: 500,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+// -------------------------------------------------------------------------
+// Invariant tests (run with --include-ignored invariant)
+// -------------------------------------------------------------------------
+
+/// Invariant: total_supply never exceeds MAX_SUPPLY, regardless of how many
+/// sequential mints and reward distributions are requested.
+#[test]
+#[ignore = "invariant"]
+fn invariant_total_supply_never_exceeds_cap() {
+    let s = setup();
+    let user = Address::generate(&s.e);
+    let reason = String::from_str(&s.e, "inv");
+
+    // Attempt to fill cap in many small mints.
+    let chunk = 1_000_000 * UNIT;
+    let mut minted: i128 = INITIAL_SUPPLY;
+    loop {
+        let room = MAX_SUPPLY - minted;
+        if room <= 0 {
+            break;
+        }
+        let batch = chunk.min(room);
+        s.token.mint(&user, &batch);
+        minted += batch;
+        assert!(
+            s.token.total_supply() <= MAX_SUPPLY,
+            "total_supply exceeded MAX_SUPPLY"
+        );
+    }
+
+    // Any further mint must fail.
+    assert_eq!(
+        s.token.try_mint(&user, &1),
+        Err(Ok(TokenError::ExceedsMaxSupply))
+    );
+    assert_eq!(
+        s.token.try_distribute_reward(&user, &1, &reason),
+        Err(Ok(TokenError::ExceedsMaxSupply))
+    );
+
+    // Supply is exactly at the cap.
+    assert_eq!(s.token.total_supply(), MAX_SUPPLY);
+    assert_eq!(s.token.remaining_supply(), 0);
+}
+
+/// Invariant: burn always reduces total_supply by exactly the burned amount.
+#[test]
+#[ignore = "invariant"]
+fn invariant_burn_reduces_supply_exactly() {
+    let s = setup();
+    let burn_amount = 500 * UNIT;
+    let supply_before = s.token.total_supply();
+    let balance_before = s.token.balance(&s.owner);
+
+    s.token.burn(&s.owner, &burn_amount);
+
+    assert_eq!(s.token.total_supply(), supply_before - burn_amount);
+    assert_eq!(s.token.balance(&s.owner), balance_before - burn_amount);
+    assert_eq!(s.token.remaining_supply(), MAX_SUPPLY - s.token.total_supply());
+}
+
+/// Invariant: remaining_supply == MAX_SUPPLY - total_supply always holds.
+#[test]
+#[ignore = "invariant"]
+fn invariant_remaining_supply_identity() {
+    let s = setup();
+    let user = Address::generate(&s.e);
+
+    for amount in [1 * UNIT, 100 * UNIT, 50_000 * UNIT] {
+        s.token.mint(&user, &amount);
+        assert_eq!(
+            s.token.remaining_supply(),
+            MAX_SUPPLY - s.token.total_supply(),
+            "remaining_supply identity broken after mint"
+        );
+    }
+
+    s.token.burn(&user, &(50_101 * UNIT));
+    assert_eq!(
+        s.token.remaining_supply(),
+        MAX_SUPPLY - s.token.total_supply(),
+        "remaining_supply identity broken after burn"
+    );
+}
+
+/// Invariant: pausing and unpausing is symmetrical — no state is lost.
+#[test]
+#[ignore = "invariant"]
+fn invariant_pause_unpause_preserves_state() {
+    let s = setup();
+    let user = Address::generate(&s.e);
+    s.token.mint(&user, &(1_000 * UNIT));
+
+    let supply_before = s.token.total_supply();
+    let balance_before = s.token.balance(&user);
+
+    s.token.pause(&s.owner);
+    assert!(s.token.paused());
+    // No state must change while paused.
+    assert_eq!(s.token.total_supply(), supply_before);
+    assert_eq!(s.token.balance(&user), balance_before);
+
+    s.token.unpause(&s.owner);
+    assert!(!s.token.paused());
+    assert_eq!(s.token.total_supply(), supply_before);
+    assert_eq!(s.token.balance(&user), balance_before);
 }
