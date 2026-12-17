@@ -16,6 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  STELLAR_CLI_VERSION: "22.0.0"
 
 defaults:
   run:
@@ -70,10 +71,16 @@ jobs:
         run: |
           stellar --version
           stellar contract build
-          for c in ndi_token ndi_lending ndi_staking; do
-            docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" target/wasm32v1-none/release/
-          done
+          mkdir -p target/wasm32v1-none/release
 
+          # Also build inside Docker (which has the locked toolchain) and copy
+          # the resulting WASMs out of the container for the upload step.
+          docker run --name stellar-build ndi-fi-stellar \
+            cargo build --release --target wasm32v1-none
+          for c in ndi_token ndi_lending ndi_staking; do
+            docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" \
+              target/wasm32v1-none/release/
+          done
           docker rm stellar-build
 
       # Retention is documented in CONTRIBUTING.md ("Build artifacts").
