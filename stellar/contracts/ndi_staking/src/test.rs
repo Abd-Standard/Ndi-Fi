@@ -7,8 +7,8 @@ use soroban_sdk::{
 };
 
 use crate::{
-    accrued_rewards, EmergencyWithdrawn, NdiStaking, NdiStakingClient, RewardClaimed, Staked,
-    StakingError, Unstaked, RATE_SCALE, SECONDS_PER_YEAR,
+    accrued_rewards, AdminChanged, AdminProposed, EmergencyWithdrawn, NdiStaking, NdiStakingClient,
+    RewardClaimed, Staked, StakingError, Unstaked, Upgraded, RATE_SCALE, SECONDS_PER_YEAR,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -425,4 +425,139 @@ fn stakers_earn_independently() {
     assert_eq!(s.staking.pending_rewards(&s.user), 100 * UNIT);
     assert_eq!(s.staking.pending_rewards(&late), 100 * UNIT);
     assert_eq!(s.staking.total_staked(), 3_000 * UNIT);
+}
+
+#[test]
+fn set_admin_requires_admin() {
+    let s = setup();
+    let attacker = Address::generate(&s.e);
+    let new_admin = Address::generate(&s.e);
+    sign_as(
+        &s,
+        &attacker,
+        "set_admin",
+        (&attacker, &new_admin).into_val(&s.e),
+    );
+    assert!(s.staking.try_set_admin(&attacker, &new_admin).is_err());
+    s.e.mock_all_auths();
+    assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
+}
+
+#[test]
+fn upgrade_requires_admin() {
+    let s = setup();
+    let attacker = Address::generate(&s.e);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[7u8; 32]);
+    sign_as(
+        &s,
+        &attacker,
+        "upgrade",
+        (&attacker, &wasm_hash).into_val(&s.e),
+    );
+    assert!(s.staking.try_upgrade(&attacker, &wasm_hash).is_err());
+}
+
+#[test]
+fn two_step_admin_transfer_happy_path() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+
+    s.staking.propose_admin(&s.owner, &new_admin);
+    let proposed = AdminProposed {
+        current_admin: s.owner.clone(),
+        proposed_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&proposed));
+    // Ownership has not moved yet.
+    assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
+
+    s.staking.accept_admin(&new_admin);
+    let changed = AdminChanged {
+        old_admin: s.owner.clone(),
+        new_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&changed));
+    assert_eq!(s.staking.get_owner(), Some(new_admin.clone()));
+
+    // The old admin can no longer perform admin actions.
+    let other = Address::generate(&s.e);
+    sign_as(&s, &s.owner, "pause", (&s.owner,).into_val(&s.e));
+    assert!(s.staking.try_pause(&s.owner).is_err());
+    s.e.mock_all_auths();
+    s.staking.pause(&new_admin);
+    assert!(s.staking.paused());
+    let _ = other;
+}
+
+#[test]
+fn accept_admin_rejects_wrong_acceptor() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+    let attacker = Address::generate(&s.e);
+    s.staking.propose_admin(&s.owner, &new_admin);
+    sign_as(&s, &attacker, "accept_admin", (&attacker,).into_val(&s.e));
+    assert!(s.staking.try_accept_admin(&attacker).is_err());
+    s.e.mock_all_auths();
+    assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
+}
+
+#[test]
+fn accept_admin_without_proposal_fails() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+    assert!(s.staking.try_accept_admin(&new_admin).is_err());
+    assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
+}
+
+#[test]
+fn propose_admin_requires_admin() {
+    let s = setup();
+    let attacker = Address::generate(&s.e);
+    let new_admin = Address::generate(&s.e);
+    sign_as(
+        &s,
+        &attacker,
+        "propose_admin",
+        (&attacker, &new_admin).into_val(&s.e),
+    );
+    assert!(s.staking.try_propose_admin(&attacker, &new_admin).is_err());
+}
+
+#[test]
+fn upgrade_by_admin_emits_event() {
+    let s = setup();
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[9u8; 32]);
+    s.staking.upgrade(&s.owner, &wasm_hash);
+    let event = Upgraded {
+        admin: s.owner.clone(),
+        wasm_hash,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&event));
+}
+
+#[test]
+fn storage_footprint_before_and_after_packing() {
+    let s = setup();
+    fund(&s, 1_000 * UNIT);
+    s.staking.stake(&s.user, &(1_000 * UNIT));
+    advance(&s, SECONDS_PER_YEAR);
+    s.staking.claim(&s.user);
+
+    // Packed storage keeps the persistent entry count small: config, owner,
+    // total staked, reward pool, and one stake record per user.
+    let persistent = s.e.storage().persistent().len();
+    let temporary = s.e.storage().temporary().len();
+    std::println!(
+        "storage footprint: persistent={} temporary={} (packed config+state, short-lived temp keys)",
+        persistent,
+        temporary
+    );
+    assert!(
+        persistent <= 5,
+        "expected packed persistent storage, got {} entries",
+        persistent
+    );
 }

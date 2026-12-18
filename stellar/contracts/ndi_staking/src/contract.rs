@@ -60,6 +60,76 @@ enum DataKey {
     Config,
     TotalStaked,
     Stake(Address),
+    PendingAdmin,
+    PendingUnstake(Address),
+}
+
+/// Packed per-user stake record. Combines the stake amount, accrual metadata
+/// and the short-lived cooldown marker so a user's state lives under a single
+/// persistent key instead of several.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackedStake {
+    /// LP tokens staked.
+    pub amount: i128,
+    /// Ledger timestamp when the stake was opened.
+    pub staked_at: u64,
+    /// Rewards already paid out for this stake.
+    pub rewards_claimed: i128,
+    /// Timestamp of `request_unstake`, if called.
+    pub unstake_requested_at: Option<u64>,
+}
+
+impl From<StakeInfo> for PackedStake {
+    fn from(s: StakeInfo) -> Self {
+        Self {
+            amount: s.amount,
+            staked_at: s.staked_at,
+            rewards_claimed: s.rewards_claimed,
+            unstake_requested_at: s.unstake_requested_at,
+        }
+    }
+}
+
+impl From<PackedStake> for StakeInfo {
+    fn from(s: PackedStake) -> Self {
+        Self {
+            amount: s.amount,
+            staked_at: s.staked_at,
+            rewards_claimed: s.rewards_claimed,
+            unstake_requested_at: s.unstake_requested_at,
+        }
+    }
+}
+
+/// Emitted when a new admin is proposed (two-step transfer).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub current_admin: Address,
+    #[topic]
+    pub pending_admin: Address,
+}
+
+/// Emitted when the admin changes, either via `accept_admin` or a direct
+/// `set_admin`/`transfer_ownership`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChanged {
+    #[topic]
+    pub old_admin: Address,
+    #[topic]
+    pub new_admin: Address,
+}
+
+/// Emitted when the contract implementation is upgraded.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upgraded {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
 }
 
 /// Emitted when a user stakes.
@@ -167,7 +237,7 @@ fn write_total(e: &Env, total: i128) {
 
 fn read_stake(e: &Env, user: &Address) -> Option<StakeInfo> {
     let key = DataKey::Stake(user.clone());
-    let stake: Option<StakeInfo> = e.storage().persistent().get(&key);
+    let stake: Option<PackedStake> = e.storage().persistent().get(&key);
     if stake.is_some() {
         e.storage().persistent().extend_ttl(
             &key,
@@ -175,12 +245,13 @@ fn read_stake(e: &Env, user: &Address) -> Option<StakeInfo> {
             PERSISTENT_TTL_EXTEND_TO,
         );
     }
-    stake
+    stake.map(StakeInfo::from)
 }
 
 fn write_stake(e: &Env, user: &Address, stake: &StakeInfo) {
     let key = DataKey::Stake(user.clone());
-    e.storage().persistent().set(&key, stake);
+    let packed: PackedStake = stake.clone().into();
+    e.storage().persistent().set(&key, &packed);
     e.storage()
         .persistent()
         .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
@@ -190,6 +261,43 @@ fn remove_stake(e: &Env, user: &Address) {
     e.storage()
         .persistent()
         .remove(&DataKey::Stake(user.clone()));
+    e.storage()
+        .temporary()
+        .remove(&DataKey::PendingUnstake(user.clone()));
+}
+
+/// Short-lived cooldown marker kept in temporary storage so it does not
+/// consume a persistent entry.
+fn read_pending_unstake(e: &Env, user: &Address) -> Option<u64> {
+    e.storage()
+        .temporary()
+        .get(&DataKey::PendingUnstake(user.clone()))
+}
+
+fn write_pending_unstake(e: &Env, user: &Address, requested_at: u64) {
+    let key = DataKey::PendingUnstake(user.clone());
+    e.storage().temporary().set(&key, &requested_at);
+    e.storage()
+        .temporary()
+        .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
+}
+
+fn clear_pending_unstake(e: &Env, user: &Address) {
+    e.storage()
+        .temporary()
+        .remove(&DataKey::PendingUnstake(user.clone()));
+}
+
+fn read_pending_admin(e: &Env) -> Option<Address> {
+    e.storage().instance().get(&DataKey::PendingAdmin)
+}
+
+fn write_pending_admin(e: &Env, admin: &Address) {
+    e.storage().instance().set(&DataKey::PendingAdmin, admin);
+}
+
+fn clear_pending_admin(e: &Env) {
+    e.storage().instance().remove(&DataKey::PendingAdmin);
 }
 
 fn pending_for(e: &Env, cfg: &Config, stake: &StakeInfo) -> Result<i128, StakingError> {
@@ -339,6 +447,7 @@ impl NdiStaking {
             .ok_or(StakingError::MathOverflow)?;
         stake.unstake_requested_at = Some(now);
         write_stake(e, &user, &stake);
+        write_pending_unstake(e, &user, now);
         UnstakeRequested {
             user,
             amount: stake.amount,
@@ -356,8 +465,8 @@ impl NdiStaking {
         user.require_auth();
         let cfg = config(e);
         let stake = read_stake(e, &user).ok_or(StakingError::NoActiveStake)?;
-        let requested_at = stake
-            .unstake_requested_at
+        let requested_at = read_pending_unstake(e, &user)
+            .or(stake.unstake_requested_at)
             .ok_or(StakingError::UnstakeNotRequested)?;
         let available_at = requested_at
             .checked_add(cfg.cooldown)
@@ -366,6 +475,7 @@ impl NdiStaking {
             return Err(StakingError::CooldownNotElapsed);
         }
         let reward = pending_for(e, &cfg, &stake)?;
+        clear_pending_unstake(e, &user);
         release_stake(e, &cfg, &user, stake.amount)?;
         if reward > 0 {
             pay_reward(e, &cfg, &user, reward)?;
@@ -446,6 +556,69 @@ impl NdiStaking {
     pub fn config(e: &Env) -> Config {
         config(e)
     }
+
+    /// Returns the pending admin, if a two-step transfer is in flight.
+    pub fn pending_admin(e: &Env) -> Option<Address> {
+        read_pending_admin(e)
+    }
+
+    /// First step of a two-step admin transfer. Current owner only.
+    #[only_owner]
+    pub fn propose_admin(e: &Env, new_admin: Address) {
+        let current = ownable::get_owner(e);
+        write_pending_admin(e, &new_admin);
+        extend_instance(e);
+        AdminProposed {
+            current_admin: current,
+            pending_admin: new_admin,
+        }
+        .publish(e);
+    }
+
+    /// Second step of a two-step admin transfer. Only the proposed admin may
+    /// accept.
+    pub fn accept_admin(e: &Env) {
+        let pending = read_pending_admin(e)
+            .unwrap_or_else(|| panic_with_error!(e, StakingError::Unauthorized));
+        pending.require_auth();
+        let old = ownable::get_owner(e);
+        clear_pending_admin(e);
+        ownable::set_owner(e, &pending);
+        extend_instance(e);
+        AdminChanged {
+            old_admin: old,
+            new_admin: pending,
+        }
+        .publish(e);
+    }
+
+    /// Directly replaces the admin. Current owner only. Emits `AdminChanged`.
+    #[only_owner]
+    pub fn set_admin(e: &Env, new_admin: Address) {
+        let old = ownable::get_owner(e);
+        clear_pending_admin(e);
+        ownable::set_owner(e, &new_admin);
+        extend_instance(e);
+        AdminChanged {
+            old_admin: old,
+            new_admin,
+        }
+        .publish(e);
+    }
+
+    /// Directly transfers ownership. Current owner only. Emits `AdminChanged`.
+    #[only_owner]
+    pub fn transfer_ownership(e: &Env, new_owner: Address) {
+        let old = ownable::get_owner(e);
+        clear_pending_admin(e);
+        ownable::set_owner(e, &new_owner);
+        extend_instance(e);
+        AdminChanged {
+            old_admin: old,
+            new_admin: new_owner,
+        }
+        .publish(e);
+    }
 }
 
 #[contractimpl(contracttrait)]
@@ -470,9 +643,16 @@ impl Pausable for NdiStaking {
 #[contractimpl]
 impl Upgradeable for NdiStaking {
     /// Replaces this contract's WASM with `new_wasm_hash` (already uploaded).
-    /// Owner only.
+    /// Owner only. Emits `Upgraded`.
     #[only_owner]
     fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
+        let admin = ownable::get_owner(e);
         upgradeable::upgrade(e, &new_wasm_hash);
+        extend_instance(e);
+        Upgraded {
+            admin,
+            new_wasm_hash,
+        }
+        .publish(e);
     }
 }

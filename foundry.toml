@@ -5,6 +5,26 @@ libs = ["lib"]
 
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
 
+[invariant]
+# Number of runs for each invariant test
+runs = 256
+# Maximum number of calls per run (bounded call sequence depth)
+depth = 64
+# Number of calls per handler sequence before reverting
+fail_on_revert = false
+# Number of shrinks to attempt when a failure is found
+shrink_run_limit = 5000
+# Maximum number of calls to shrink to
+shrink_sequence_limit = 100
+# Number of calls per handler sequence
+call_override = false
+# Dictionary weight for shrinking
+dictionary_weight = 40
+# Include storage values in the dictionary
+include_storage = true
+# Include push bytes in the dictionary
+include_push_bytes = true
+
 [doc]
 out = "docs/reference/solidity"
 title = "Ndi-Fi Solidity API Reference"

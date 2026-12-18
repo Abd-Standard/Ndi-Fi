@@ -31,10 +31,21 @@ const DECIMALS_OFFSET: u32 = 0;
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
-    DepositCap,
-    InterestRate,
-    Borrower,
-    Debt,
+    /// Packed contract configuration and debt state (single persistent key).
+    Config,
+    /// Pending admin awaiting acceptance of a two-step transfer.
+    PendingAdmin,
+}
+
+/// Packed configuration and debt state stored under a single instance key to
+/// minimise Soroban storage footprint (one key instead of four).
+#[contracttype]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Config {
+    pub deposit_cap: i128,
+    pub interest_rate: i128,
+    pub borrower: Option<Address>,
+    pub debt: DebtState,
 }
 
 /// Outstanding borrower debt. `amount` already includes interest capitalised
@@ -99,6 +110,33 @@ pub struct EmergencyWithdrawn {
     pub amount: i128,
 }
 
+/// Emitted when a two-step admin transfer is proposed.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub current_admin: Address,
+    pub pending_admin: Address,
+}
+
+/// Emitted when the contract admin/owner changes.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChanged {
+    #[topic]
+    pub old_admin: Option<Address>,
+    pub new_admin: Address,
+}
+
+/// Emitted when the contract implementation is upgraded.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upgraded {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+}
+
 /// NdiLending vault contract.
 #[contract]
 pub struct NdiLending;
@@ -117,29 +155,35 @@ fn fail(e: &Env, err: LendingError) -> ! {
     panic_with_error!(e, err)
 }
 
-fn read_debt(e: &Env) -> DebtState {
+fn read_config(e: &Env) -> Config {
     e.storage()
         .instance()
-        .get(&DataKey::Debt)
+        .get(&DataKey::Config)
         .unwrap_or_default()
 }
 
+fn write_config(e: &Env, config: &Config) {
+    e.storage().instance().set(&DataKey::Config, config);
+}
+
+fn read_debt(e: &Env) -> DebtState {
+    read_config(e).debt
+}
+
 fn read_rate(e: &Env) -> i128 {
-    e.storage()
-        .instance()
-        .get(&DataKey::InterestRate)
-        .unwrap_or(0)
+    read_config(e).interest_rate
 }
 
 fn read_cap(e: &Env) -> i128 {
-    e.storage()
-        .instance()
-        .get(&DataKey::DepositCap)
-        .unwrap_or(0)
+    read_config(e).deposit_cap
 }
 
 fn read_borrower(e: &Env) -> Option<Address> {
-    e.storage().instance().get(&DataKey::Borrower)
+    read_config(e).borrower
+}
+
+fn read_pending_admin(e: &Env) -> Option<Address> {
+    e.storage().instance().get(&DataKey::PendingAdmin)
 }
 
 /// Debt including interest accrued since the last write. Read-only.
@@ -161,7 +205,9 @@ fn debt_with_interest(e: &Env) -> Result<DebtState, LendingError> {
 /// Capitalises pending interest into stored debt and returns it.
 fn accrue(e: &Env) -> Result<DebtState, LendingError> {
     let debt = debt_with_interest(e)?;
-    e.storage().instance().set(&DataKey::Debt, &debt);
+    let mut config = read_config(e);
+    config.debt = debt.clone();
+    write_config(e, &config);
     Ok(debt)
 }
 
@@ -271,14 +317,16 @@ impl NdiLending {
         Vault::set_decimals_offset(e, DECIMALS_OFFSET);
         Base::set_metadata(e, Vault::decimals(e), name, symbol);
         ownable::set_owner(e, &owner);
-        let storage = e.storage().instance();
-        storage.set(&DataKey::DepositCap, &deposit_cap);
-        storage.set(&DataKey::InterestRate, &interest_rate);
-        storage.set(
-            &DataKey::Debt,
-            &DebtState {
-                amount: 0,
-                last_accrual: e.ledger().timestamp(),
+        write_config(
+            e,
+            &Config {
+                deposit_cap,
+                interest_rate,
+                borrower: None,
+                debt: DebtState {
+                    amount: 0,
+                    last_accrual: e.ledger().timestamp(),
+                },
             },
         );
         extend_instance(e);
@@ -301,7 +349,9 @@ impl NdiLending {
             .amount
             .checked_add(amount)
             .ok_or(LendingError::MathOverflow)?;
-        e.storage().instance().set(&DataKey::Debt, &debt);
+        let mut config = read_config(e);
+        config.debt = debt.clone();
+        write_config(e, &config);
 
         token::Client::new(e, &Vault::query_asset(e)).transfer(
             &e.current_contract_address(),
@@ -332,7 +382,9 @@ impl NdiLending {
         }
         let paid = amount.min(debt.amount);
         debt.amount -= paid;
-        e.storage().instance().set(&DataKey::Debt, &debt);
+        let mut config = read_config(e);
+        config.debt = debt.clone();
+        write_config(e, &config);
 
         token::Client::new(e, &Vault::query_asset(e)).transfer(
             &from,
@@ -357,10 +409,9 @@ impl NdiLending {
             return Err(LendingError::DebtOutstanding);
         }
         let old_borrower = read_borrower(e);
-        match &borrower {
-            Some(addr) => e.storage().instance().set(&DataKey::Borrower, addr),
-            None => e.storage().instance().remove(&DataKey::Borrower),
-        }
+        let mut config = read_config(e);
+        config.borrower = borrower.clone();
+        write_config(e, &config);
         BorrowerUpdated {
             old_borrower,
             new_borrower: borrower,
@@ -379,7 +430,9 @@ impl NdiLending {
         }
         accrue(e)?;
         let old_rate = read_rate(e);
-        e.storage().instance().set(&DataKey::InterestRate, &rate);
+        let mut config = read_config(e);
+        config.interest_rate = rate;
+        write_config(e, &config);
         InterestRateUpdated {
             old_rate,
             new_rate: rate,
@@ -396,7 +449,9 @@ impl NdiLending {
             return Err(LendingError::InvalidCap);
         }
         let old_cap = read_cap(e);
-        e.storage().instance().set(&DataKey::DepositCap, &cap);
+        let mut config = read_config(e);
+        config.deposit_cap = cap;
+        write_config(e, &config);
         DepositCapUpdated {
             old_cap,
             new_cap: cap,
@@ -454,6 +509,72 @@ impl NdiLending {
     pub fn utilization(e: &Env) -> i128 {
         interest::utilization(Self::total_debt(e), idle_assets(e))
             .unwrap_or_else(|| fail(e, LendingError::MathOverflow))
+    }
+
+    /// Returns the pending admin awaiting acceptance, if any.
+    pub fn pending_admin(e: &Env) -> Option<Address> {
+        read_pending_admin(e)
+    }
+
+    /// First step of a two-step admin transfer. Current owner only.
+    #[only_owner]
+    pub fn propose_admin(e: &Env, new_admin: Address) {
+        let current_admin = ownable::get_owner(e);
+        e.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        AdminProposed {
+            current_admin,
+            pending_admin: new_admin,
+        }
+        .publish(e);
+        extend_instance(e);
+    }
+
+    /// Second step of a two-step admin transfer. Only the pending admin may
+    /// accept, and must authorise the call.
+    pub fn accept_admin(e: &Env) {
+        let pending = read_pending_admin(e).unwrap_or_else(|| fail(e, LendingError::NoPendingAdmin));
+        pending.require_auth();
+        let old_admin = ownable::get_owner(e);
+        ownable::set_owner(e, &pending);
+        e.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminChanged {
+            old_admin: Some(old_admin),
+            new_admin: pending,
+        }
+        .publish(e);
+        extend_instance(e);
+    }
+
+    /// Directly sets the admin/owner. Owner only, with explicit auth check.
+    #[only_owner]
+    pub fn set_admin(e: &Env, new_admin: Address) {
+        let current_admin = ownable::get_owner(e);
+        current_admin.require_auth();
+        ownable::set_owner(e, &new_admin);
+        e.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminChanged {
+            old_admin: Some(current_admin),
+            new_admin,
+        }
+        .publish(e);
+        extend_instance(e);
+    }
+
+    /// Transfers ownership directly. Owner only, with explicit auth check.
+    #[only_owner]
+    pub fn transfer_ownership(e: &Env, new_owner: Address) {
+        let current_admin = ownable::get_owner(e);
+        current_admin.require_auth();
+        ownable::set_owner(e, &new_owner);
+        e.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminChanged {
+            old_admin: Some(current_admin),
+            new_admin: new_owner,
+        }
+        .publish(e);
+        extend_instance(e);
     }
 }
 
@@ -655,9 +776,17 @@ impl Pausable for NdiLending {
 #[contractimpl]
 impl Upgradeable for NdiLending {
     /// Replaces this contract's WASM with `new_wasm_hash` (already uploaded).
-    /// Owner only.
+    /// Owner only, with explicit auth check.
     #[only_owner]
-    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, operator: Address) {
+        let admin = ownable::get_owner(e);
+        admin.require_auth();
         upgradeable::upgrade(e, &new_wasm_hash);
+        Upgraded {
+            admin,
+            new_wasm_hash,
+        }
+        .publish(e);
+        extend_instance(e);
     }
 }

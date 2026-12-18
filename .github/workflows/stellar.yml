@@ -69,12 +69,24 @@ jobs:
       - name: stellar contract build
         run: |
           stellar --version
-          stellar contract build
+          docker run --rm --name stellar-build \
+            -v "$PWD:/app/stellar" \
+            -w /app/stellar \
+            ndi-fi-stellar \
+            stellar contract build --locked
           for c in ndi_token ndi_lending ndi_staking; do
             docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" target/wasm32v1-none/release/
           done
 
           docker rm stellar-build
+
+      - name: Verify reproducible .wasm digests
+        run: |
+          if [ ! -f deployments/wasm-digests.txt ]; then
+            echo "::error::deployments/wasm-digests.txt is missing"
+            exit 1
+          fi
+          sha256sum -c deployments/wasm-digests.txt
 
       # Retention is documented in CONTRIBUTING.md ("Build artifacts").
       - name: Upload compiled .wasm contracts

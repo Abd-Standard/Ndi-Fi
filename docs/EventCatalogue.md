@@ -77,6 +77,9 @@ Soroban events are structured as `(contract_id, topics, data)`. The `#[topic]` f
 |---|---|---|---|
 | `RewardDistributed` | `recipient: Address` | `amount: i128`, `reason: String` | `distribute_reward()` or `distribute_rewards()` mints tokens |
 | `TokensRecovered` | `token: Address`, `to: Address` | `amount: i128` | Owner calls `recover_tokens()` |
+| `AdminProposed` | `current_admin: Address`, `proposed_admin: Address` | _(none)_ | Current admin calls `propose_admin()` to start a two-step admin transfer |
+| `AdminChanged` | `old_admin: Address`, `new_admin: Address` | _(none)_ | Proposed admin calls `accept_admin()` and the admin role is transferred |
+| `Upgraded` | `admin: Address` | `new_wasm_hash: BytesN<32>` | Admin calls `upgrade()` to replace the contract implementation |
 
 **Inherited SEP-41 events** (emitted by `stellar_tokens` base):
 - `transfer` topic on every `transfer()` and `transfer_from()`.
@@ -94,6 +97,9 @@ Soroban events are structured as `(contract_id, topics, data)`. The `#[topic]` f
 | `Unstaked` | `user: Address` | `amount: i128`, `reward: i128` | `unstake()` completes after the cooldown |
 | `EmergencyWithdrawn` | `user: Address` | `amount: i128`, `forfeited_reward: i128` | `emergency_withdraw()` returns principal and forfeits pending rewards |
 | `RewardsFunded` | `from: Address` | `amount: i128` | `fund_rewards()` transfers reward tokens into the pool |
+| `AdminProposed` | `current_admin: Address`, `proposed_admin: Address` | _(none)_ | Current admin calls `propose_admin()` to start a two-step admin transfer |
+| `AdminChanged` | `old_admin: Address`, `new_admin: Address` | _(none)_ | Proposed admin calls `accept_admin()` and the admin role is transferred |
+| `Upgraded` | `admin: Address` | `new_wasm_hash: BytesN<32>` | Admin calls `upgrade()` to replace the contract implementation |
 
 ---
 
@@ -107,6 +113,9 @@ Soroban events are structured as `(contract_id, topics, data)`. The `#[topic]` f
 | `DepositCapUpdated` | _(none)_ | `old_cap: i128`, `new_cap: i128` | Owner calls `set_deposit_cap()` |
 | `InterestRateUpdated` | _(none)_ | `old_rate: i128`, `new_rate: i128` | Owner calls `set_interest_rate()` |
 | `EmergencyWithdrawn` | `to: Address` | `amount: i128` | Owner calls `emergency_withdraw()` while paused |
+| `AdminProposed` | `current_admin: Address`, `proposed_admin: Address` | _(none)_ | Current admin calls `propose_admin()` to start a two-step admin transfer |
+| `AdminChanged` | `old_admin: Address`, `new_admin: Address` | _(none)_ | Proposed admin calls `accept_admin()` and the admin role is transferred |
+| `Upgraded` | `admin: Address` | `new_wasm_hash: BytesN<32>` | Admin calls `upgrade()` to replace the contract implementation |
 
 **Inherited vault events** (emitted by `stellar_tokens` vault base):
 - `deposit` – on every `deposit()` or `mint()`.

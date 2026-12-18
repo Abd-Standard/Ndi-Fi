@@ -10,6 +10,8 @@ publish = false
 repository = "https://github.com/Ndi-Fi/Ndi-Fi"
 
 # Exact pins. stellar-* 0.8.0 requires soroban-sdk ^28, so soroban-sdk 29.x is not usable yet.
+# All dependencies are pinned with `=` so builds are reproducible; Cargo.lock is committed
+# and every build must be invoked with `--locked` (see docs/BUILD.md).
 [workspace.dependencies]
 soroban-sdk = "=28.0.0"
 stellar-tokens = "=0.8.0"
@@ -20,6 +22,15 @@ ndi-token = { path = "contracts/ndi_token" }
 ndi-lending = { path = "contracts/ndi_lending" }
 ndi-staking = { path = "contracts/ndi_staking" }
 
+# Deterministic release profile used for all ndi_* wasm artifacts.
+# - opt-level = "z": size-optimized codegen
+# - lto = true: full link-time optimization (single codegen unit)
+# - codegen-units = 1: single codegen unit for reproducible output
+# - strip = "symbols": strip symbols from the wasm
+# - panic = "abort": no unwinding machinery
+# - debug = 0 / debug-assertions = false: no debug info or assertions
+# - overflow-checks = true: keep arithmetic overflow checks
+# Build with: cargo build --release --locked --target wasm32-unknown-unknown
 [profile.release]
 opt-level = "z"
 overflow-checks = true
