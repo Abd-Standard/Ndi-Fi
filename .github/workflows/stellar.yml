@@ -88,3 +88,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  deploy-script-validate:
+    name: deploy_testnet.sh validate/dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate with default env
+        run: ./stellar/scripts/deploy_testnet.sh --validate
+
+      - name: Validate with LENDING_ASSET_ID / LP_TOKEN_ID overrides
+        env:
+          LENDING_ASSET_ID: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+          LP_TOKEN_ID: CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM
+        run: ./stellar/scripts/deploy_testnet.sh --validate
+
+      - name: Fail fast on invalid numeric input
+        run: |
+          set +e
+          output=$(INTEREST_RATE=abc ./stellar/scripts/deploy_testnet.sh --validate 2>&1)
+          status=$?
+          set -e
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::expected non-zero exit for INTEREST_RATE=abc"
+            exit 1
+          fi
+          if ! echo "$output" | grep -qi "INTEREST_RATE"; then
+            echo "::error::error message did not mention INTEREST_RATE"
+            exit 1
+          fi
+

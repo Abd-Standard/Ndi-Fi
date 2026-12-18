@@ -271,10 +271,10 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         require(_amount > 0, "Amount must be greater than zero");
         require(supportedCollateralTokens[_tokenAddress].tokenAddress != address(0), "Token not supported");
 
-        require(IERC20(_tokenAddress).transferFrom(msg.sender, address(this), _amount), "Transfer failed");
-
         collateralBalances[msg.sender][_tokenAddress] += _amount;
         totalCollateral += _amount;
+
+        _safeTransferFrom(IERC20(_tokenAddress), msg.sender, address(this), _amount);
 
         emit CollateralDeposited(msg.sender, _amount);
     }
@@ -299,7 +299,7 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         collateralBalances[msg.sender][_tokenAddress] -= _amount;
         totalCollateral -= _amount;
 
-        require(IERC20(_tokenAddress).transfer(msg.sender, _amount), "Transfer failed");
+        _safeTransfer(IERC20(_tokenAddress), msg.sender, _amount);
 
         emit CollateralWithdrawn(msg.sender, _amount);
     }
@@ -408,9 +408,7 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         uint256 totalDebt = userLoan.principal + userLoan.originationFee;
         require(_amount == totalDebt, "Must repay full debt amount");
 
-        require(lendingToken.transferFrom(msg.sender, address(this), _amount), "Transfer failed");
-
-        // Clear the loan
+        // Clear the loan state before external interaction (CEI ordering)
         userLoan.isActive = false;
         totalBorrowed -= userLoan.principal;
 
@@ -424,6 +422,8 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         // Reset loan data
         userLoan.principal = 0;
         userLoan.originationFee = 0;
+
+        _safeTransferFrom(lendingToken, msg.sender, address(this), _amount);
     }
 
     /// @notice Liquidates an undercollateralized loan and seizes the borrower's collateral.
@@ -443,31 +443,30 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         uint256 penaltyValue = (totalDebtValue * liquidationPenalty) / BASIS_POINTS;
         uint256 collateralToSeizeValue = totalDebtValue + penaltyValue;
 
-        // Repay debt (transfer lending token from liquidator to this contract)
-        require(lendingToken.transferFrom(msg.sender, address(this), totalDebt), "Debt repayment failed");
-
         // Get collateral addresses sorted by value
         address[] memory sortedCollateral = _sortCollateral(_borrower);
 
-        uint256 seizedValue = 0;
-
-        // Loop tokens; call compact helper to seize from each token
-        for (uint256 i = 0; i < sortedCollateral.length && seizedValue < collateralToSeizeValue; i++) {
-            (uint256 addedValue, uint256 amountSeized) =
-                _seizeFromToken(_borrower, sortedCollateral[i], collateralToSeizeValue - seizedValue);
-            amountSeized += 0;
-            // addedValue is the USD (or price-denominated) value we added to seizedValue
-            if (addedValue > 0) {
-                seizedValue += addedValue;
-            }
-        }
-
-        // Update global accounting & loan state
+        // Update global accounting & loan state before external interactions (CEI ordering)
         totalBorrowed -= loan.principal;
 
         loan.isActive = false;
         loan.principal = 0;
         loan.originationFee = 0;
+
+        // Repay debt (transfer lending token from liquidator to this contract)
+        _safeTransferFrom(lendingToken, msg.sender, address(this), totalDebt);
+
+        uint256 seizedValue = 0;
+
+        // Loop tokens; call compact helper to seize from each token
+        for (uint256 i = 0; i < sortedCollateral.length && seizedValue < collateralToSeizeValue; i++) {
+            (uint256 addedValue,) =
+                _seizeFromToken(_borrower, sortedCollateral[i], collateralToSeizeValue - seizedValue);
+            // addedValue is the USD (or price-denominated) value we added to seizedValue
+            if (addedValue > 0) {
+                seizedValue += addedValue;
+            }
+        }
 
         emit LoanLiquidated(_borrower, msg.sender, seizedValue, totalDebt);
     }
@@ -509,8 +508,19 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
 
     function _getLatestPrice(AggregatorV3Interface priceFeed) internal view returns (uint256) {
         (, int256 price,,,) = priceFeed.latestRoundData();
+        require(price > 0, "Invalid price");
         // Price is returned with 8 decimals, so we convert it to 18 decimals
         return uint256(price) * 1e10;
+    }
+
+    /// @dev Performs an ERC-20 transfer and reverts if it returns false.
+    function _safeTransfer(IERC20 token, address to, uint256 amount) internal {
+        require(token.transfer(to, amount), "Transfer failed");
+    }
+
+    /// @dev Performs an ERC-20 transferFrom and reverts if it returns false.
+    function _safeTransferFrom(IERC20 token, address from, address to, uint256 amount) internal {
+        require(token.transferFrom(from, to, amount), "Transfer failed");
     }
     /// @dev Seizes collateral of a single token up to `remainingValueToSeize`.
     /// @param borrower Borrower whose collateral is seized.
@@ -550,9 +560,9 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         lockedCollateral[borrower][tokenAddress] = 0;
         totalCollateral -= amountSeized;
 
-        require(IERC20(tokenAddress).transfer(msg.sender, amountSeized), "Collateral transfer failed");
-
         seizedValueAdded = (amountSeized * tokenPrice) / (10 ** collateralDecimals);
+
+        _safeTransfer(IERC20(tokenAddress), msg.sender, amountSeized);
     }
 
     /// @notice Returns the price-denominated value of a borrower's active principal.
@@ -658,6 +668,6 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
     /// @param _token Address of the ERC-20 token to recover.
     /// @param _amount Amount of tokens to transfer.
     function emergencyWithdraw(IERC20 _token, uint256 _amount) external onlyOwner {
-        require(_token.transfer(owner(), _amount), "Emergency withdrawal failed");
+        _safeTransfer(_token, owner(), _amount);
     }
 }
