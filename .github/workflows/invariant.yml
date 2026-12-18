@@ -48,6 +48,9 @@ jobs:
 
       - name: Run invariant / property tests
         working-directory: stellar
+        env:
+          INVARIANT_RUNS: "256"
+          INVARIANT_DEPTH: "64"
         run: cargo test --locked -- --include-ignored invariant
 
   foundry-invariants:
@@ -64,6 +67,10 @@ jobs:
           version: 1.2.3
 
       - name: Run Foundry invariant tests
+        env:
+          FOUNDRY_INVARIANT_RUNS: "256"
+          FOUNDRY_INVARIANT_DEPTH: "64"
+          FOUNDRY_INVARIANT_FAIL_ON_REVERT: "false"
         run: forge test --match-path "test/invariant/**" -vvv
 
   notify-on-failure:
@@ -83,12 +90,12 @@ jobs:
               '',
               '## Reproduce locally',
               '```bash',
-              '# Stellar',
+              '# Stellar (bounded invariant loop)',
               'cd stellar',
-              'cargo test --locked -- --include-ignored invariant',
+              'INVARIANT_RUNS=256 INVARIANT_DEPTH=64 cargo test --locked -- --include-ignored invariant',
               '',
-              '# Foundry',
-              'forge test --match-path "test/invariant/**" -vvv',
+              '# Foundry (handler-based invariants, bounded calls)',
+              'FOUNDRY_INVARIANT_RUNS=256 FOUNDRY_INVARIANT_DEPTH=64 forge test --match-path "test/invariant/**" -vvv',
               '```',
             ].join('\n');
 

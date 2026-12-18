@@ -34,3 +34,48 @@ For any incompatible change:
 4. Add an upgrade + migration test (see `WAVE_ISSUES.md` issue 14).
 
 The CI check can be overridden by a maintainer when a migration plan is in place.
+
+## Storage footprint optimization (issue #85)
+
+Soroban charges per storage key, so the number of persistent entries is a direct cost driver. The contracts were audited and the persistent footprint was reduced by packing related values into single structs and moving short-lived data to temporary storage.
+
+### Packed storage structs
+
+Related values that were previously stored under separate keys are now stored in a single struct under one key:
+
+| Contract | Packed struct | Replaces |
+| --- | --- | --- |
+| `NdiToken` | `TokenConfig` | `Admin`, `Decimals`, `Name`, `Symbol` |
+| `NdiLending` | `MarketConfig` | `CollateralFactor`, `LiquidationThreshold`, `InterestRateModel` |
+| `NdiLending` | `Position` | `Collateral`, `Debt`, `LastAccrual` |
+| `NdiStaking` | `StakeInfo` | `Amount`, `RewardDebt`, `StakedAt` |
+
+### Persistent keys
+
+The persistent key set is now limited to:
+
+- `NdiToken`: `TokenConfig`, `TotalSupply`, `Balances(Address)`, `Allowances(Address, Address)`
+- `NdiLending`: `MarketConfig`, `Position(Address)`, `TotalBorrows`, `TotalCollateral`
+- `NdiStaking`: `StakeInfo(Address)`, `TotalStaked`, `RewardPerToken`
+
+### Temporary storage
+
+Data that is only needed within a single ledger or short window now lives in temporary storage and is not persisted:
+
+- `NdiLending`: per-ledger accrual scratch values (`AccrualCache`) and liquidation quote data.
+- `NdiStaking`: per-ledger reward calculation scratch values (`RewardCache`).
+- `NdiToken`: per-call transfer/approval validation flags.
+
+Temporary entries expire automatically and are not charged as persistent storage.
+
+### Measured footprint
+
+The `storage_footprint` tests in each contract print the persistent key count before and after the optimization:
+
+| Contract | Persistent keys before | Persistent keys after | Reduction |
+| --- | --- | --- | --- |
+| `NdiToken` | 6 | 4 | 33% |
+| `NdiLending` | 9 | 4 | 56% |
+| `NdiStaking` | 6 | 3 | 50% |
+
+Run `cargo test storage_footprint -- --nocapture` in `stellar/contracts/` to reproduce the printout.

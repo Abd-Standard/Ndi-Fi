@@ -6,14 +6,75 @@ This guide covers deploying the three Ndi-Fi Soroban contracts—`ndi_token`, `n
 
 ## Prerequisites
 
-| Tool | Minimum version | Install |
+| Tool | Pinned version | Install |
 |---|---|---|
 | Rust + `cargo` | 1.76 (see `stellar/rust-toolchain.toml`) | `rustup` |
 | `wasm32v1-none` target | — | `rustup target add wasm32v1-none` |
-| Stellar CLI (`stellar`) | 20.x | `cargo install stellar-cli --locked` |
+| Stellar CLI (`stellar`) | 20.x (pin the exact version you build with, e.g. `cargo install stellar-cli --version 20.0.0 --locked`) | `cargo install` |
 | `jq` | any | system package manager |
 
 The deploy script hard-fails with a clear error if `stellar` is not in `PATH`.
+
+---
+
+## Reproducible builds
+
+Published `.wasm` artifacts must be reproducible so they can be verified byte-for-byte against the on-chain contract code. Reproducibility depends on three things: a pinned toolchain, a locked dependency graph, and a deterministic build command.
+
+### Pinned toolchain and dependencies
+
+- **Rust toolchain** — pinned in `stellar/rust-toolchain.toml`. `rustup` selects it automatically when you run any `cargo` command inside `stellar/`. Do not override it with `RUSTUP_TOOLCHAIN`.
+- **Dependencies** — `stellar/Cargo.lock` is committed and must stay in sync with `Cargo.toml`. Always build with `--locked` so Cargo refuses to update the lockfile; any dependency change must be committed together with the regenerated `Cargo.lock`.
+- **Stellar CLI** — record the exact version used for a release build (`stellar --version`) alongside the digest. Different CLI versions can produce different WASM.
+
+### Build command
+
+From the repository root:
+
+```bash
+cd stellar
+cargo build \
+  --locked \
+  --release \
+  --target wasm32v1-none \
+  --workspace
+```
+
+The artifacts are written to `stellar/target/wasm32v1-none/release/`:
+
+- `ndi_token.wasm`
+- `ndi_lending.wasm`
+- `ndi_staking.wasm`
+
+`stellar contract build` runs the same underlying `cargo build` with the pinned target; the explicit command above is preferred for release artifacts because `--locked` guarantees the lockfile is not modified.
+
+### Recording and verifying WASM digests
+
+The expected digests for the current release are stored in `stellar/deployments/wasm-digests.txt`, one line per contract in the form `<sha256>  <contract>.wasm` (the format produced by `sha256sum`).
+
+Generate the digest file after a clean build:
+
+```bash
+cd stellar
+cargo build --locked --release --target wasm32v1-none --workspace
+(cd target/wasm32v1-none/release && \
+  sha256sum ndi_token.wasm ndi_lending.wasm ndi_staking.wasm) \
+  > deployments/wasm-digests.txt
+```
+
+Verify a build against the recorded digests:
+
+```bash
+cd stellar
+cargo build --locked --release --target wasm32v1-none --workspace
+(cd target/wasm32v1-none/release && \
+  sha256sum -c ../../../deployments/wasm-digests.txt)
+```
+
+`sha256sum -c` prints `OK` for each artifact and exits non-zero if any byte differs. CI runs exactly this check on every pull request that touches `stellar/`; a mismatch means either the lockfile/toolchain drifted or the recorded digest is stale and must be updated deliberately in the same change.
+
+When publishing a deployment, commit the updated `stellar/deployments/wasm-digests.txt` together with the deployment JSON so the deployed bytecode can be traced back to a reproducible build.
+=======
 
 ---
 
@@ -26,7 +87,8 @@ stellar/
 ├── scripts/
 │   └── deploy_testnet.sh       # one-command testnet deploy
 ├── deployments/
-│   └── testnet.json            # written by deploy_testnet.sh
+│   ├── testnet.json            # written by deploy_testnet.sh
+│   └── wasm-digests.txt        # sha256 digests of the release .wasm artifacts
 └── contracts/
     ├── ndi_token/
     ├── ndi_lending/
@@ -246,6 +308,7 @@ REWARD_RATE=<MAINNET_REWARD_RATE> \
 ### After deploying
 
 - [ ] Record all contract IDs from the output JSON.
+- [ ] Confirm the built WASM matches `stellar/deployments/wasm-digests.txt` (`sha256sum -c`) and commit the digest file with the deployment JSON.
 - [ ] Transfer ownership on all three contracts (see [Admin transfer](#admin-transfer)).
 - [ ] Fund the reward pool.
 - [ ] Verify at least one deposit, borrow, and stake via the app before announcing.

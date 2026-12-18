@@ -7,7 +7,8 @@ use soroban_sdk::{
 };
 
 use crate::{
-    NdiToken, NdiTokenClient, RewardDistributed, TokenError, DECIMALS, INITIAL_SUPPLY, MAX_SUPPLY,
+    AdminChanged, AdminProposed, NdiToken, NdiTokenClient, RewardDistributed, TokenError, Upgraded,
+    DECIMALS, INITIAL_SUPPLY, MAX_SUPPLY,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -270,4 +271,103 @@ fn ownership_transfer_two_step() {
     s.token.transfer_ownership(&new_owner, &(ledger + 100));
     s.token.accept_ownership();
     assert_eq!(s.token.get_owner(), Some(new_owner));
+}
+
+#[test]
+fn set_admin_requires_admin_auth() {
+    let s = setup();
+    let attacker = Address::generate(&s.e);
+    let new_admin = Address::generate(&s.e);
+    sign_as(
+        &s,
+        &attacker,
+        "set_admin",
+        (&attacker, new_admin.clone()).into_val(&s.e),
+    );
+    assert!(s.token.try_set_admin(&new_admin).is_err());
+    assert_eq!(s.token.get_admin(), Some(s.owner.clone()));
+}
+
+#[test]
+fn upgrade_requires_admin_auth() {
+    let s = setup();
+    let attacker = Address::generate(&s.e);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[0u8; 32]);
+    sign_as(
+        &s,
+        &attacker,
+        "upgrade",
+        (&attacker, wasm_hash.clone()).into_val(&s.e),
+    );
+    assert!(s.token.try_upgrade(&wasm_hash).is_err());
+}
+
+#[test]
+fn admin_transfer_two_step_emits_events() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+
+    s.token.propose_admin(&new_admin);
+    let proposed = AdminProposed {
+        current_admin: s.owner.clone(),
+        proposed_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&proposed));
+    assert_eq!(s.token.get_admin(), Some(s.owner.clone()));
+
+    s.token.accept_admin();
+    let changed = AdminChanged {
+        old_admin: s.owner.clone(),
+        new_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&changed));
+    assert_eq!(s.token.get_admin(), Some(new_admin));
+}
+
+#[test]
+fn accept_admin_rejects_wrong_caller() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+    let attacker = Address::generate(&s.e);
+    s.token.propose_admin(&new_admin);
+    sign_as(&s, &attacker, "accept_admin", (&attacker,).into_val(&s.e));
+    assert!(s.token.try_accept_admin().is_err());
+    assert_eq!(s.token.get_admin(), Some(s.owner.clone()));
+}
+
+#[test]
+fn upgrade_emits_event() {
+    let s = setup();
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[7u8; 32]);
+    s.token.upgrade(&wasm_hash);
+    let expected = Upgraded {
+        admin: s.owner.clone(),
+        wasm_hash: wasm_hash.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&expected));
+}
+
+/// Prints the persistent/temporary storage footprint of the contract so the
+/// packed-storage refactor can be compared before/after.
+#[test]
+fn storage_footprint_report() {
+    let s = setup();
+    let user = Address::generate(&s.e);
+    s.token.mint(&user, &(1_000 * UNIT));
+    s.token.distribute_reward(&user, &(5 * UNIT), &String::from_str(&s.e, "footprint"));
+
+    let persistent = s.e.storage().persistent().len();
+    let temporary = s.e.storage().temporary().len();
+    let instance = s.e.storage().instance().len();
+    std::println!(
+        "storage footprint: instance={} persistent={} temporary={} total={}",
+        instance,
+        persistent,
+        temporary,
+        instance + persistent + temporary
+    );
+    assert!(persistent > 0);
 }

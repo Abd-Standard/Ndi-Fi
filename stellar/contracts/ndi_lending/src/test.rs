@@ -7,7 +7,8 @@ use soroban_sdk::{
 };
 
 use crate::{
-    interest::SECONDS_PER_YEAR, Borrowed, LendingError, NdiLending, NdiLendingClient, Repaid,
+    interest::SECONDS_PER_YEAR, AdminChanged, AdminProposed, Borrowed, LendingError, NdiLending,
+    NdiLendingClient, Repaid, Upgraded,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -497,4 +498,127 @@ fn second_depositor_gets_fair_shares_after_interest() {
     s.asset_admin.mint(&late, &(110 * UNIT));
     let shares = s.vault.deposit(&(110 * UNIT), &late, &late, &late);
     assert!(shares > 99 * UNIT && shares <= 100 * UNIT);
+}
+
+#[test]
+fn set_admin_and_upgrade_require_admin() {
+    let s = setup();
+    let attacker = Address::generate(&s.e);
+    let new_admin = Address::generate(&s.e);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[7u8; 32]);
+
+    sign_as(&s, &attacker, "set_admin", (&new_admin,).into_val(&s.e));
+    assert!(s.vault.try_set_admin(&new_admin).is_err());
+
+    sign_as(
+        &s,
+        &attacker,
+        "upgrade",
+        (&wasm_hash,).into_val(&s.e),
+    );
+    assert!(s.vault.try_upgrade(&wasm_hash).is_err());
+
+    s.e.mock_all_auths();
+    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
+}
+
+#[test]
+fn two_step_admin_transfer() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+    let attacker = Address::generate(&s.e);
+
+    // Propose: only the current admin may propose.
+    sign_as(&s, &attacker, "propose_admin", (&new_admin,).into_val(&s.e));
+    assert!(s.vault.try_propose_admin(&new_admin).is_err());
+
+    s.e.mock_all_auths();
+    s.vault.propose_admin(&new_admin);
+    assert_eq!(s.vault.pending_admin(), Some(new_admin.clone()));
+    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
+
+    let proposed = AdminProposed {
+        admin: s.owner.clone(),
+        pending: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&proposed));
+
+    // Accept: only the pending admin may accept.
+    sign_as(&s, &attacker, "accept_admin", ().into_val(&s.e));
+    assert!(s.vault.try_accept_admin().is_err());
+
+    sign_as(&s, &new_admin, "accept_admin", ().into_val(&s.e));
+    s.vault.accept_admin();
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
+
+    let changed = AdminChanged {
+        old_admin: s.owner.clone(),
+        new_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&changed));
+}
+
+#[test]
+fn set_admin_emits_event_and_clears_pending() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+    let pending = Address::generate(&s.e);
+
+    s.vault.propose_admin(&pending);
+    assert_eq!(s.vault.pending_admin(), Some(pending.clone()));
+
+    s.vault.set_admin(&new_admin);
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
+
+    let changed = AdminChanged {
+        old_admin: s.owner.clone(),
+        new_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&changed));
+}
+
+#[test]
+fn upgrade_emits_event() {
+    let s = setup();
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[9u8; 32]);
+    s.vault.upgrade(&wasm_hash);
+
+    let upgraded = Upgraded {
+        admin: s.owner.clone(),
+        wasm_hash: wasm_hash.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&upgraded));
+}
+
+#[test]
+fn storage_footprint_is_packed() {
+    let s = setup();
+    deposit(&s, 1_000 * UNIT);
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+    s.vault.borrow(&(100 * UNIT));
+
+    // Count persistent entries and total serialized bytes held by the contract.
+    let mut entries: u32 = 0;
+    let mut bytes: u32 = 0;
+    for (key, val) in s.e.as_contract(&s.id, || {
+        s.e.storage().persistent().iter()
+    }) {
+        entries += 1;
+        bytes += key.to_xdr(&s.e).len() + val.to_xdr(&s.e).len();
+    }
+
+    // Packed storage keeps the persistent footprint small and bounded.
+    std::println!(
+        "storage footprint: {} persistent entries, {} bytes",
+        entries,
+        bytes
+    );
+    assert!(entries <= 8, "expected packed storage, got {entries} entries");
+    assert!(bytes < 2_000, "expected compact storage, got {bytes} bytes");
 }

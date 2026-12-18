@@ -48,9 +48,23 @@ pub enum TokenError {
     MathOverflow = 6,
 }
 
+/// Packed per-recipient reward metadata stored under a single persistent key.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RewardInfo {
+    pub last_reward_at: u64,
+    pub total_rewarded: i128,
+    pub reward_count: u32,
+}
+
+/// Storage keys. Related values are packed into a single struct to minimize
+/// the number of persistent entries charged by Soroban.
 #[contracttype]
 enum DataKey {
-    LastRewardAt(Address),
+    /// Packed reward metadata per recipient (one persistent key per account).
+    RewardInfo(Address),
+    /// Two-step admin transfer: the address that may accept ownership.
+    PendingAdmin,
 }
 
 /// Emitted for every reward minted through `distribute_reward(s)`.
@@ -61,6 +75,37 @@ pub struct RewardDistributed {
     pub recipient: Address,
     pub amount: i128,
     pub reason: String,
+}
+
+/// Emitted when the owner proposes a new admin (first step of the two-step
+/// admin transfer).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub current_admin: Address,
+    #[topic]
+    pub pending_admin: Address,
+}
+
+/// Emitted when the admin actually changes (constructor, direct transfer or
+/// accepted proposal).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChanged {
+    #[topic]
+    pub old_admin: Address,
+    #[topic]
+    pub new_admin: Address,
+}
+
+/// Emitted when the contract implementation is upgraded.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upgraded {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
 }
 
 /// Emitted when the owner recovers tokens sent to this contract by mistake.
@@ -96,8 +141,16 @@ fn check_room(e: &Env, amount: i128) -> Result<(), TokenError> {
 
 fn mint_reward(e: &Env, recipient: &Address, amount: i128, reason: &String) {
     Capped::mint(e, recipient, amount);
-    let key = DataKey::LastRewardAt(recipient.clone());
-    e.storage().persistent().set(&key, &e.ledger().timestamp());
+    let key = DataKey::RewardInfo(recipient.clone());
+    let mut info = e.storage().persistent().get(&key).unwrap_or(RewardInfo {
+        last_reward_at: 0,
+        total_rewarded: 0,
+        reward_count: 0,
+    });
+    info.last_reward_at = e.ledger().timestamp();
+    info.total_rewarded = info.total_rewarded.saturating_add(amount);
+    info.reward_count = info.reward_count.saturating_add(1);
+    e.storage().persistent().set(&key, &info);
     e.storage()
         .persistent()
         .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
@@ -192,8 +245,8 @@ impl NdiToken {
 
     /// Returns the ledger timestamp of the last reward minted to `account`, or 0.
     pub fn last_reward_at(e: &Env, account: Address) -> u64 {
-        let key = DataKey::LastRewardAt(account);
-        let value = e.storage().persistent().get(&key);
+        let key = DataKey::RewardInfo(account);
+        let value: Option<RewardInfo> = e.storage().persistent().get(&key);
         if value.is_some() {
             e.storage().persistent().extend_ttl(
                 &key,
@@ -201,7 +254,83 @@ impl NdiToken {
                 PERSISTENT_TTL_EXTEND_TO,
             );
         }
-        value.unwrap_or(0)
+        value.map(|info| info.last_reward_at).unwrap_or(0)
+    }
+
+    /// Returns the packed reward metadata for `account` (zeroed if none).
+    pub fn reward_info(e: &Env, account: Address) -> RewardInfo {
+        let key = DataKey::RewardInfo(account);
+        let value: Option<RewardInfo> = e.storage().persistent().get(&key);
+        if value.is_some() {
+            e.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_TTL_THRESHOLD,
+                PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        value.unwrap_or(RewardInfo {
+            last_reward_at: 0,
+            total_rewarded: 0,
+            reward_count: 0,
+        })
+    }
+
+    /// Returns the pending admin address, if a transfer is in progress.
+    pub fn pending_admin(e: &Env) -> Option<Address> {
+        e.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// First step of the two-step admin transfer. Owner only. Stores the
+    /// proposed admin in temporary storage (short-lived until accepted) and
+    /// emits `AdminProposed`.
+    #[only_owner]
+    pub fn propose_admin(e: &Env, new_admin: Address) {
+        let current = ownable::get_owner(e);
+        e.storage().temporary().set(&DataKey::PendingAdmin, &new_admin);
+        e.storage().temporary().extend_ttl(
+            &DataKey::PendingAdmin,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND_TO,
+        );
+        AdminProposed {
+            current_admin: current,
+            pending_admin: new_admin,
+        }
+        .publish(e);
+        extend_instance(e);
+    }
+
+    /// Second step of the two-step admin transfer. Only the pending admin may
+    /// accept. Emits `AdminChanged`.
+    pub fn accept_admin(e: &Env) {
+        let pending: Address = e
+            .storage()
+            .temporary()
+            .get(&DataKey::PendingAdmin)
+            .expect("no pending admin");
+        pending.require_auth();
+        let old_admin = ownable::get_owner(e);
+        e.storage().temporary().remove(&DataKey::PendingAdmin);
+        ownable::set_owner(e, &pending);
+        AdminChanged {
+            old_admin,
+            new_admin: pending,
+        }
+        .publish(e);
+        extend_instance(e);
+    }
+
+    /// Directly transfers ownership. Owner only. Emits `AdminChanged`.
+    #[only_owner]
+    pub fn set_admin(e: &Env, new_admin: Address) {
+        let old_admin = ownable::get_owner(e);
+        ownable::set_owner(e, &new_admin);
+        AdminChanged {
+            old_admin,
+            new_admin,
+        }
+        .publish(e);
+        extend_instance(e);
     }
 
     /// Returns the maximum supply (`MAX_SUPPLY`).
@@ -275,7 +404,20 @@ impl FungibleBurnable for NdiToken {
 }
 
 #[contractimpl(contracttrait)]
-impl Ownable for NdiToken {}
+impl Ownable for NdiToken {
+    /// Transfers ownership directly. Owner only. Emits `AdminChanged`.
+    #[only_owner]
+    fn transfer_ownership(e: &Env, new_owner: Address) {
+        let old_admin = ownable::get_owner(e);
+        ownable::set_owner(e, &new_owner);
+        AdminChanged {
+            old_admin,
+            new_admin: new_owner,
+        }
+        .publish(e);
+        extend_instance(e);
+    }
+}
 
 #[contractimpl(contracttrait)]
 impl Pausable for NdiToken {
@@ -295,9 +437,16 @@ impl Pausable for NdiToken {
 #[contractimpl]
 impl Upgradeable for NdiToken {
     /// Replaces this contract's WASM with `new_wasm_hash` (already uploaded).
-    /// Owner only.
+    /// Owner only. Emits `Upgraded`.
     #[only_owner]
     fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
+        let admin = ownable::get_owner(e);
         upgradeable::upgrade(e, &new_wasm_hash);
+        Upgraded {
+            admin,
+            new_wasm_hash,
+        }
+        .publish(e);
+        extend_instance(e);
     }
 }

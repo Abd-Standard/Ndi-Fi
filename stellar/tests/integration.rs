@@ -8,9 +8,9 @@ use ndi_lending::{interest::SECONDS_PER_YEAR, NdiLending, NdiLendingClient};
 use ndi_staking::{accrued_rewards, NdiStaking, NdiStakingClient};
 use ndi_token::{NdiToken, NdiTokenClient, INITIAL_SUPPLY};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Events as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, String,
+    Address, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -153,4 +153,209 @@ fn ndi_pause_blocks_staking_rewards() {
     // ...but emergency withdraw only moves LP tokens and still works.
     assert_eq!(p.staking.emergency_withdraw(&bob), 1_000 * UNIT);
     assert_eq!(p.lp.balance(&bob), 1_000 * UNIT);
+}
+
+/// Returns true if the most recent events emitted by `contract` include one
+/// whose topics start with `topic0` (and optionally `topic1`).
+fn has_event(e: &Env, contract: &Address, topic0: &Symbol, topic1: Option<&Symbol>) -> bool {
+    let events = e.events().all();
+    for i in 0..events.len() {
+        let (addr, topics, _data) = events.get(i).unwrap();
+        if &addr != contract {
+            continue;
+        }
+        let t0: Val = topics.get(0).unwrap();
+        let expected0: Val = topic0.clone().into_val(e);
+        if t0.get_payload() != expected0.get_payload() {
+            continue;
+        }
+        match topic1 {
+            None => return true,
+            Some(t1) => {
+                if topics.len() < 2 {
+                    continue;
+                }
+                let actual1: Val = topics.get(1).unwrap();
+                let expected1: Val = t1.clone().into_val(e);
+                if actual1.get_payload() == expected1.get_payload() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn two_step_admin_transfer_and_upgrade_across_contracts() {
+    let p = deploy();
+    let new_admin = Address::generate(&p.e);
+    let stranger = Address::generate(&p.e);
+
+    // --- NdiToken: propose + accept, unauthorized rejection, events ---
+    p.ndi.propose_admin(&p.owner, &new_admin);
+    assert!(has_event(
+        &p.e,
+        &p.ndi.address,
+        &Symbol::new(&p.e, "admin_proposed"),
+        None
+    ));
+    // A stranger cannot accept the pending transfer.
+    assert!(p.ndi.try_accept_admin(&stranger).is_err());
+    p.ndi.accept_admin(&new_admin);
+    assert!(has_event(
+        &p.e,
+        &p.ndi.address,
+        &Symbol::new(&p.e, "admin_changed"),
+        None
+    ));
+    // Old admin can no longer propose.
+    assert!(p.ndi.try_propose_admin(&p.owner, &stranger).is_err());
+
+    // --- NdiLending: propose + accept, unauthorized rejection, events ---
+    p.lending.propose_admin(&p.owner, &new_admin);
+    assert!(has_event(
+        &p.e,
+        &p.lending.address,
+        &Symbol::new(&p.e, "admin_proposed"),
+        None
+    ));
+    assert!(p.lending.try_accept_admin(&stranger).is_err());
+    p.lending.accept_admin(&new_admin);
+    assert!(has_event(
+        &p.e,
+        &p.lending.address,
+        &Symbol::new(&p.e, "admin_changed"),
+        None
+    ));
+    assert!(p.lending.try_propose_admin(&p.owner, &stranger).is_err());
+
+    // --- NdiStaking: propose + accept, unauthorized rejection, events ---
+    p.staking.propose_admin(&p.owner, &new_admin);
+    assert!(has_event(
+        &p.e,
+        &p.staking.address,
+        &Symbol::new(&p.e, "admin_proposed"),
+        None
+    ));
+    assert!(p.staking.try_accept_admin(&stranger).is_err());
+    p.staking.accept_admin(&new_admin);
+    assert!(has_event(
+        &p.e,
+        &p.staking.address,
+        &Symbol::new(&p.e, "admin_changed"),
+        None
+    ));
+    assert!(p.staking.try_propose_admin(&p.owner, &stranger).is_err());
+
+    // --- Upgrade: restricted to admin and emits an event ---
+    let new_wasm_hash = [7u8; 32];
+    // A non-admin cannot upgrade.
+    assert!(p.lending.try_upgrade(&stranger, &new_wasm_hash).is_err());
+    // The current admin can upgrade and an event is emitted.
+    p.lending.upgrade(&new_admin, &new_wasm_hash);
+    assert!(has_event(
+        &p.e,
+        &p.lending.address,
+        &Symbol::new(&p.e, "upgraded"),
+        None
+    ));
+}
+
+/// Bounded adversarial loop asserting share/asset accounting parity for the
+/// lending vault: total assets must always cover the sum of redeemable shares
+/// and no account may ever hold a negative share balance.
+#[test]
+fn lending_share_asset_parity_invariant_loop() {
+    let p = deploy();
+    let alice = Address::generate(&p.e);
+    let bob = Address::generate(&p.e);
+    let desk = Address::generate(&p.e);
+
+    p.usdc_admin.mint(&alice, &(50_000 * UNIT));
+    p.usdc_admin.mint(&bob, &(50_000 * UNIT));
+    p.usdc_admin.mint(&desk, &(20_000 * UNIT));
+    p.lending.set_borrower(&Some(desk.clone()));
+
+    let mut alice_shares: i128 = 0;
+    let mut bob_shares: i128 = 0;
+
+    // Deterministic pseudo-random sequence, bounded to keep the test fast.
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for _ in 0..64 {
+        let op = next() % 4;
+        match op {
+            0 => {
+                // Deposit from a random user.
+                let amount = ((next() % 5_000) + 1) as i128 * UNIT;
+                if next() % 2 == 0 {
+                    let shares = p.lending.deposit(&amount, &alice, &alice, &alice);
+                    alice_shares += shares;
+                } else {
+                    let shares = p.lending.deposit(&amount, &bob, &bob, &bob);
+                    bob_shares += shares;
+                }
+            }
+            1 => {
+                // Borrower draws against the vault.
+                let amount = ((next() % 2_000) + 1) as i128 * UNIT;
+                let _ = p.lending.try_borrow(&amount);
+            }
+            2 => {
+                // Borrower repays part of the debt.
+                let debt = p.lending.total_debt();
+                if debt > 0 {
+                    let amount = (debt / 2).max(UNIT);
+                    let _ = p.lending.try_repay(&desk, &amount);
+                }
+            }
+            _ => {
+                // A random user redeems part of their shares.
+                let redeem_alice = next() % 2 == 0;
+                let (shares, user) = if redeem_alice {
+                    (alice_shares, &alice)
+                } else {
+                    (bob_shares, &bob)
+                };
+                if shares > 0 {
+                    let to_redeem = (shares / 2).max(1);
+                    let assets = p.lending.redeem(&to_redeem, user, user, user);
+                    assert!(assets >= 0);
+                    if redeem_alice {
+                        alice_shares -= to_redeem;
+                    } else {
+                        bob_shares -= to_redeem;
+                    }
+                }
+            }
+        }
+
+        // Invariant 1: shares are non-negative.
+        assert!(alice_shares >= 0);
+        assert!(bob_shares >= 0);
+        assert!(p.lending.total_supply() >= 0);
+
+        // Invariant 2: total assets cover the sum of redeemable shares.
+        let total_assets = p.lending.total_assets();
+        let sum_redeemable = alice_shares + bob_shares;
+        assert!(
+            total_assets >= sum_redeemable,
+            "total_assets {} < sum_redeemable {}",
+            total_assets,
+            sum_redeemable
+        );
+
+        // Advance time so interest accrues between operations.
+        advance(&p.e, 3_600);
+    }
+
+    // Final sanity: the vault's accounting still balances.
+    assert!(p.lending.total_assets() >= alice_shares + bob_shares);
 }
