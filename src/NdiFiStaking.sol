@@ -184,6 +184,7 @@ contract NdiStaking is Ownable, ReentrancyGuard {
     function executeWithdrawal() external nonReentrant {
         WithdrawalRequest storage req = withdrawalRequests[msg.sender];
         require(req.exists, "No withdrawal requested");
+        // slither-disable-next-line timestamp
         require(block.timestamp >= req.requestedAt + WITHDRAW_WAIT, "Too early");
 
         StakeInfo storage s = stakes[msg.sender];
@@ -195,8 +196,12 @@ contract NdiStaking is Ownable, ReentrancyGuard {
         // Store values before withdrawal
         uint256 stakedAmount = s.amount;
 
-        // Mark as withdrawn
+        // Mark as withdrawn and clear state before external calls (checks-effects-interactions)
         s.withdrawn = true;
+        s.amount = 0;
+        s.rewardsClaimed += reward;
+        totalStaked -= stakedAmount;
+        delete withdrawalRequests[msg.sender];
 
         // Withdraw principal from vault by redeeming all shares owned by this contract
         uint256 sharesToRedeem = vault.balanceOf(address(this));
@@ -204,19 +209,9 @@ contract NdiStaking is Ownable, ReentrancyGuard {
 
         if (reward > 0) {
             rewardToken.safeTransfer(msg.sender, reward);
-            s.rewardsClaimed += reward;
         }
 
-        totalStaked -= stakedAmount;
-
-        delete withdrawalRequests[msg.sender];
-
         emit Withdrawn(msg.sender, stakedAmount, reward);
-
-        // Don't delete stake info - just mark it as withdrawn with amount = 0
-        // This allows external contracts to verify the withdrawal status
-        s.amount = 0;
-        // s.withdrawn is already set to true above
     }
 
     /// @notice Returns vault profits that exceed the recorded total staked amount.
@@ -230,6 +225,7 @@ contract NdiStaking is Ownable, ReentrancyGuard {
     /// @dev Only callable by the owner.
     /// @param to Address receiving the profits.
     function skimProfits(address to) external onlyOwner nonReentrant {
+        require(to != address(0), "Zero address");
         uint256 profit = getProfits();
         require(profit > 0, "No profits");
         vault.withdraw(profit, to, address(this));

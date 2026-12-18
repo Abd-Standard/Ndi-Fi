@@ -5,18 +5,35 @@
 # Usage (from anywhere):
 #   ./stellar/scripts/deploy_testnet.sh
 #
-# Optional environment variables:
+# Usage:
+#   ./stellar/scripts/deploy_testnet.sh              # deploy to testnet
+#   ./stellar/scripts/deploy_testnet.sh --dry-run    # validate inputs, print config
+#   ./stellar/scripts/deploy_testnet.sh --validate   # alias for --dry-run
+#
+# Optional environment variables (all overrides; defaults shown):
 #   STELLAR_IDENTITY   CLI identity name to deploy with      (default: ndi-deployer)
-#   LENDING_ASSET_ID   SEP-41 asset for the lending vault    (default: native XLM SAC)
+#                      Must be a non-empty string.
+#   LENDING_ASSET_ID   SEP-41 asset for the lending vault    (default: native XLM SAC,
+#                      resolved via `stellar contract id asset --asset native`).
+#                      When set, must be a valid contract/asset ID (C... or
+#                      <CODE>:<ISSUER>).
 #   LP_TOKEN_ID        SEP-41 LP token to stake (e.g. a Soroswap pair).
 #                      Default: a testnet-only placeholder asset "NDILP" issued by
 #                      the deployer and wrapped in a Stellar Asset Contract.
-#   DEPOSIT_CAP        Lending deposit cap in stroops       (default: 100,000 units)
+#                      When set, must be a valid contract/asset ID (C... or
+#                      <CODE>:<ISSUER>).
+#   DEPOSIT_CAP        Lending deposit cap in stroops       (default: 100,000 units = 1000000000000)
+#                      Must be a positive integer.
 #   INTEREST_RATE      Borrower APR scaled by 1e7            (default: 500000 = 5%)
+#                      Must be a non-negative integer.
 #   REWARD_RATE        Staking APR scaled by 1e7             (default: 1000000 = 10%)
-#   MIN_STAKE          Minimum stake in stroops              (default: 1 unit)
-#   MAX_STAKE          Maximum stake in stroops              (default: 1,000,000 units)
+#                      Must be a non-negative integer.
+#   MIN_STAKE          Minimum stake in stroops              (default: 1 unit = 10000000)
+#                      Must be a non-negative integer.
+#   MAX_STAKE          Maximum stake in stroops              (default: 1,000,000 units = 10000000000000)
+#                      Must be a non-negative integer and >= MIN_STAKE.
 #   COOLDOWN_SECONDS   Unstake cooldown                      (default: 1814400 = 21 days)
+#                      Must be a non-negative integer.
 #
 # The script never prints or writes secret keys. Keys live in the Stellar CLI
 # config directory (~/.config/stellar by default), which is outside this repo.
@@ -39,6 +56,92 @@ WASM_DIR="${STELLAR_DIR}/target/wasm32v1-none/release"
 OUT_FILE="${STELLAR_DIR}/deployments/${NETWORK}.json"
 
 log() { printf '==> %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run|--validate)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      die "unknown argument '$1' (supported: --dry-run, --validate, --help)"
+      ;;
+  esac
+done
+
+is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
+is_asset_id() {
+  # Accept a contract ID (C... 56 chars) or a classic asset "<CODE>:<ISSUER>".
+  [[ "$1" =~ ^C[A-Z2-7]{55}$ ]] || [[ "$1" =~ ^[A-Za-z0-9]{1,12}:G[A-Z2-7]{55}$ ]]
+}
+
+validate_config() {
+  local errors=0
+  fail() { printf 'error: %s\n' "$*" >&2; errors=$((errors + 1)); }
+
+  [[ -n "${IDENTITY}" ]] || fail "STELLAR_IDENTITY must not be empty"
+
+  is_uint "${DEPOSIT_CAP}" || fail "DEPOSIT_CAP must be a non-negative integer (got '${DEPOSIT_CAP}')"
+  if is_uint "${DEPOSIT_CAP}" && [[ "${DEPOSIT_CAP}" -le 0 ]]; then
+    fail "DEPOSIT_CAP must be greater than zero (got '${DEPOSIT_CAP}')"
+  fi
+  is_uint "${INTEREST_RATE}" || fail "INTEREST_RATE must be a non-negative integer (got '${INTEREST_RATE}')"
+  is_uint "${REWARD_RATE}" || fail "REWARD_RATE must be a non-negative integer (got '${REWARD_RATE}')"
+  is_uint "${MIN_STAKE}" || fail "MIN_STAKE must be a non-negative integer (got '${MIN_STAKE}')"
+  is_uint "${MAX_STAKE}" || fail "MAX_STAKE must be a non-negative integer (got '${MAX_STAKE}')"
+  is_uint "${COOLDOWN_SECONDS}" || fail "COOLDOWN_SECONDS must be a non-negative integer (got '${COOLDOWN_SECONDS}')"
+
+  if is_uint "${MIN_STAKE}" && is_uint "${MAX_STAKE}" && [[ "${MAX_STAKE}" -lt "${MIN_STAKE}" ]]; then
+    fail "MAX_STAKE (${MAX_STAKE}) must be >= MIN_STAKE (${MIN_STAKE})"
+  fi
+
+  if [[ -n "${LENDING_ASSET_ID:-}" ]] && ! is_asset_id "${LENDING_ASSET_ID}"; then
+    fail "LENDING_ASSET_ID must be a contract ID (C...) or '<CODE>:<ISSUER>' (got '${LENDING_ASSET_ID}')"
+  fi
+  if [[ -n "${LP_TOKEN_ID:-}" ]] && ! is_asset_id "${LP_TOKEN_ID}"; then
+    fail "LP_TOKEN_ID must be a contract ID (C...) or '<CODE>:<ISSUER>' (got '${LP_TOKEN_ID}')"
+  fi
+
+  [[ "${errors}" -eq 0 ]] || die "configuration validation failed (${errors} problem(s)); see messages above"
+}
+
+validate_config
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  log "Dry-run mode: validating configuration only (no keys generated, no funding, no build, no transactions)"
+  if [[ -n "${LENDING_ASSET_ID:-}" ]]; then
+    LENDING_ASSET_DESC="${LENDING_ASSET_ID} (override)"
+  else
+    LENDING_ASSET_DESC="native XLM SAC (default)"
+  fi
+  if [[ -n "${LP_TOKEN_ID:-}" ]]; then
+    LP_TOKEN_DESC="${LP_TOKEN_ID} (override)"
+  else
+    LP_TOKEN_DESC="placeholder NDILP SAC issued by ${IDENTITY} (default)"
+  fi
+  cat >&2 <<EOF
+==> Resolved configuration:
+    NETWORK            = ${NETWORK}
+    STELLAR_IDENTITY   = ${IDENTITY}
+    LENDING_ASSET_ID   = ${LENDING_ASSET_DESC}
+    LP_TOKEN_ID        = ${LP_TOKEN_DESC}
+    DEPOSIT_CAP        = ${DEPOSIT_CAP}
+    INTEREST_RATE      = ${INTEREST_RATE}
+    REWARD_RATE        = ${REWARD_RATE}
+    MIN_STAKE          = ${MIN_STAKE}
+    MAX_STAKE          = ${MAX_STAKE}
+    COOLDOWN_SECONDS   = ${COOLDOWN_SECONDS}
+    OUT_FILE           = ${OUT_FILE}
+EOF
+  log "Validation passed"
+  exit 0
+fi
 
 command -v stellar >/dev/null 2>&1 || {
   echo "error: the 'stellar' CLI is not installed. See stellar/README.md." >&2

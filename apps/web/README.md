@@ -16,6 +16,24 @@ position data, health factors, and transaction flows.
 
 ---
 
+## Quickstart
+
+```bash
+# 1. Install dependencies (from the repo root, monorepo-friendly)
+pnpm install
+
+# 2. Configure environment variables
+cp apps/web/.env.example apps/web/.env.local
+# then edit apps/web/.env.local (see Environment variables below)
+
+# 3. Start the dev server
+pnpm --filter web dev
+```
+
+The app starts at `http://localhost:3000`. Hot-reload is enabled by default.
+
+---
+
 ## Install
 
 ```bash
@@ -53,6 +71,15 @@ pnpm start
 
 ---
 
+## Lint & format
+
+```bash
+pnpm lint      # ESLint (next/core-web-vitals + TypeScript rules)
+pnpm format    # Prettier write
+```
+
+---
+
 ## Tests
 
 ```bash
@@ -70,6 +97,14 @@ End-to-end tests (Playwright) live in `e2e/` and require a local stack:
 
 ```bash
 pnpm test:e2e
+```
+
+The wagmi/viem smoke test connects to a local Anvil node (`http://127.0.0.1:8545`).
+Start one before running it:
+
+```bash
+anvil
+pnpm test -- smoke
 ```
 
 ---
@@ -101,6 +136,8 @@ apps/web/
 ├── app/                  # Next.js App Router pages and layouts
 │   ├── layout.tsx        # Root layout (providers, fonts, metadata)
 │   ├── page.tsx          # Landing / dashboard
+│   ├── globals.css       # Tailwind entry point
+│   ├── providers/        # WagmiProvider + QueryClientProvider
 │   ├── lend/             # Lending flows (deposit collateral, borrow, repay)
 │   └── stake/            # Staking flows (stake, claim rewards, withdraw)
 ├── components/           # Shared UI components (see Conventions below)
@@ -109,11 +146,33 @@ apps/web/
 ├── hooks/                # Custom React hooks (see Conventions below)
 ├── lib/                  # Non-React utilities (contract ABIs, formatters, …)
 │   ├── abis/             # JSON ABIs auto-generated from Foundry output
-│   └── wagmi.ts          # wagmi config and chain definitions
+│   ├── contracts.ts      # Contract addresses + ABI bindings
+│   └── wagmi.ts          # wagmi config, chains, and public client
 ├── e2e/                  # Playwright end-to-end tests
 ├── public/               # Static assets
+├── tailwind.config.ts    # Tailwind configuration
+├── tsconfig.json         # TypeScript config with `@/*` path alias
+├── .eslintrc.json        # ESLint config
+├── .prettierrc           # Prettier config
 └── .env.example          # Template for required environment variables
 ```
+
+### Path alias
+
+Imports use the `@/*` alias, which maps to the `apps/web` root:
+
+```ts
+import { wagmiConfig } from '@/lib/wagmi';
+import { Button } from '@/components/ui/Button';
+```
+
+### Stack
+
+- **Next.js** (App Router) with **TypeScript**
+- **Tailwind CSS** for styling
+- **wagmi + viem** for typed Ethereum connectivity (mainnet + Sepolia)
+- **ESLint** and **Prettier** for linting and formatting
+- **Vitest** for unit tests, **Playwright** for end-to-end tests
 
 ---
 

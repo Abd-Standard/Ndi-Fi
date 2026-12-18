@@ -52,7 +52,9 @@ contract NdiFiVault is ERC4626, Ownable {
     event deposited(uint256 amount);
 
     /// @notice Emitted when the owner performs an emergency asset withdrawal.
-    event withdrawSuccessful();
+    /// @param recipient Address receiving the recovered assets.
+    /// @param amount Amount of underlying assets recovered.
+    event withdrawSuccessful(address indexed recipient, uint256 amount);
 
     /// @notice Emitted when vault shares are redeemed.
     event redeemed();
@@ -179,11 +181,12 @@ contract NdiFiVault is ERC4626, Ownable {
     /// @param to Recipient used for the zero-address check.
     /// @param _initialOwner Address receiving the recovered assets.
     function emergencyWithdraw(address to, address _initialOwner) public onlyOwner {
-        if (to == address(0)) revert invalidAddress();
-        uint256 balance = IERC20(asset()).balanceOf(address(this));
+        if (to == address(0) || _initialOwner == address(0)) revert invalidAddress();
+        IERC20 token = IERC20(asset());
+        uint256 balance = token.balanceOf(address(this));
         if (balance > 0) {
-            IERC20(asset()).safeTransfer(_initialOwner, balance);
-            emit withdrawSuccessful();
+            token.safeTransfer(_initialOwner, balance);
+            emit withdrawSuccessful(_initialOwner, balance);
         }
     }
 
@@ -192,12 +195,12 @@ contract NdiFiVault is ERC4626, Ownable {
     /// @param from Address whose shares are redeemed.
     /// @param to Address receiving the redeemed assets.
     function emergencyRedeem(address from, address to) public onlyOwner {
-        if (to == address(0)) revert invalidAddress();
+        if (from == address(0) || to == address(0)) revert invalidAddress();
         uint256 shares = super.balanceOf(from);
 
         if (shares > 0) {
             uint256 assets = super.previewRedeem(shares);
-            _withdraw(msg.sender, from, to, assets, shares);
+            _withdraw(msg.sender, to, from, assets, shares);
         }
     }
 
@@ -226,10 +229,11 @@ contract NdiFiVault is ERC4626, Ownable {
         if (_to == address(0)) revert invalidAddress();
         if (_amount <= 0) revert invalidAmount();
 
-        uint256 availableAssets = IERC20(asset()).balanceOf(address(this));
+        IERC20 token = IERC20(asset());
+        uint256 availableAssets = token.balanceOf(address(this));
         if (_amount > availableAssets) revert invalidAmount();
 
-        IERC20(asset()).safeTransfer(_to, _amount);
+        token.safeTransfer(_to, _amount);
         emit LendingTokensWithdrawn(_to, _amount);
     }
 
@@ -237,5 +241,11 @@ contract NdiFiVault is ERC4626, Ownable {
     /// @return Available balance for lending
     function getAvailableLiquidity() external view returns (uint256) {
         return IERC20(asset()).balanceOf(address(this));
+    }
+
+    /// @dev Resolve the ERC-4626 `deposit`/`mint`/`withdraw`/`redeem` overloads through the
+    ///      base implementation so that internal callers always use the guarded paths.
+    function _deposit(address caller, address receiver, uint256 assets, uint256 shares) internal override {
+        super._deposit(caller, receiver, assets, shares);
     }
 }

@@ -78,19 +78,21 @@ This file contains only public data (contract IDs and public keys). Secret keys 
 
 ### Environment variable overrides
 
-All defaults can be overridden without editing the script:
+All defaults can be overridden without editing the script. Every override is listed below with its default value:
 
 | Variable | Default | Description |
 |---|---|---|
-| `STELLAR_IDENTITY` | `ndi-deployer` | CLI identity name |
-| `LENDING_ASSET_ID` | Native XLM SAC | SEP-41 asset for the lending vault |
-| `LP_TOKEN_ID` | Testnet placeholder `NDILP` | SEP-41 LP token to stake |
+| `NETWORK` | `testnet` | Target network passed to the Stellar CLI (`testnet` or `mainnet`) |
+| `STELLAR_IDENTITY` | `ndi-deployer` | CLI identity name used as the deployer/source account |
+| `LENDING_ASSET_ID` | Native XLM SAC (resolved for the target network) | SEP-41 asset contract ID for the lending vault. Override to use a custom USDC or other asset |
+| `LP_TOKEN_ID` | Testnet placeholder `NDILP` | SEP-41 LP token contract ID to stake. Override to point at a real Soroswap pair LP token |
 | `DEPOSIT_CAP` | 100,000 units (in stroops) | Lending deposit cap |
 | `INTEREST_RATE` | `500000` (5% APR) | Borrower APR, scaled by 1e7 |
 | `REWARD_RATE` | `1000000` (10% APR) | Staking APR, scaled by 1e7 |
 | `MIN_STAKE` | 1 unit | Minimum staking amount in stroops |
 | `MAX_STAKE` | 1,000,000 units | Maximum staking amount in stroops |
 | `COOLDOWN_SECONDS` | `1814400` (21 days) | Unstake cooldown |
+| `DEPLOYMENTS_FILE` | `stellar/deployments/testnet.json` | Path where the deployment JSON is written |
 
 **Rate scaling:** a rate of `1_000_000` means 10% APR (`1_000_000 / 10_000_000 = 10%`). The scale factor is 1e7, so 100% APR = `10_000_000`.
 
@@ -103,6 +105,46 @@ LENDING_ASSET_ID=CXYZ... \
 INTEREST_RATE=800000 \
 ./stellar/scripts/deploy_testnet.sh
 ```
+
+Example—deploy against a custom USDC asset and a Soroswap pair LP token:
+
+```bash
+LENDING_ASSET_ID=<USDC_SAC_CONTRACT_ID> \
+LP_TOKEN_ID=<SOROSWAP_PAIR_LP_CONTRACT_ID> \
+./stellar/scripts/deploy_testnet.sh
+```
+
+### Dry-run / validate mode
+
+Before running a real deployment, use the script's validation mode to check your inputs without touching the network:
+
+```bash
+# Validate the default configuration
+./stellar/scripts/deploy_testnet.sh --dry-run
+
+# Validate a custom configuration (all overrides are checked)
+LENDING_ASSET_ID=<USDC_SAC_CONTRACT_ID> \
+LP_TOKEN_ID=<SOROSWAP_PAIR_LP_CONTRACT_ID> \
+INTEREST_RATE=800000 \
+./stellar/scripts/deploy_testnet.sh --validate
+```
+
+`--dry-run` and `--validate` are equivalent. In this mode the script:
+
+1. Checks that the `stellar` CLI is available in `PATH`.
+2. Checks that every required input is present and well-formed (contract IDs look like valid `C...` StrKey addresses, numeric parameters are positive integers, rates are within the 1e7 scale, `MIN_STAKE <= MAX_STAKE`).
+3. Prints the resolved configuration (every variable and its effective value, including defaults) so you can confirm the overrides took effect.
+4. Exits without building, funding, or deploying anything.
+
+**Fail-fast behavior:** if a required input is missing or invalid, the script exits immediately with a non-zero status and a clear message naming the offending variable and the expected format, for example:
+
+```
+error: LENDING_ASSET_ID must be a valid contract ID (starts with 'C', 56 characters)
+error: LP_TOKEN_ID must be a valid contract ID (starts with 'C', 56 characters)
+error: INTEREST_RATE must be a positive integer (got 'abc')
+```
+
+No partial state is created and nothing is written to `stellar/deployments/`. Always run `--dry-run` with your intended overrides before a real testnet or mainnet deployment, and include it in CI (see `.github/workflows/` for the sandbox validation job).
 
 ### Identities and funding
 
@@ -199,7 +241,7 @@ REWARD_RATE=<MAINNET_REWARD_RATE> \
 ./stellar/scripts/deploy_testnet.sh
 ```
 
-> The script's `NETWORK` variable is hard-coded to `testnet`. Before a mainnet deployment, change line `NETWORK="testnet"` to `NETWORK="mainnet"` in a copy of the script, or pass it as an environment variable if you have patched the script to support it.
+> Validate the mainnet configuration first with `--dry-run` (see [Dry-run / validate mode](#dry-run--validate-mode)) before executing the deployment. The script's `NETWORK` variable defaults to `testnet`; pass `NETWORK=mainnet` to target mainnet.
 
 ### After deploying
 
@@ -331,6 +373,9 @@ Install the Stellar CLI: `cargo install stellar-cli --locked`
 
 **`error: missing ndi_token.wasm`**
 The build step failed. Run `cd stellar && stellar contract build` manually and check the Rust compiler output.
+
+**`error: LENDING_ASSET_ID must be a valid contract ID` / `error: LP_TOKEN_ID must be a valid contract ID`**
+The override value is empty or malformed. Contract IDs start with `C` and are 56 characters long. Run `./stellar/scripts/deploy_testnet.sh --dry-run` to validate all overrides before deploying.
 
 **Friendbot funding skipped**
 The deployer account is already funded on testnet. This is expected on subsequent runs.

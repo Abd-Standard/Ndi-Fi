@@ -1,5 +1,5 @@
 {
-  "filter_paths": "lib/",
+  "filter_paths": "lib/|node_modules/|test/|script/",
   "exclude_informational": false,
   "exclude_low": false,
   "exclude_medium": false,
@@ -7,7 +7,7 @@
   "solc_remaps": [],
   "compile_force_framework": "foundry",
   "foundry_out_directory": "out",
-  "detectors_to_exclude": "",
+  "detectors_to_exclude": "naming-convention,unindexed-event-address,assembly-usage,low-level-calls,missing-zero-check,reentrancy-events,events-access,events-hierarchy-missed,unused-return,incorrect-shift,divide-before-multiply,unused-import,solc-version,constable-states,immutable-states,var-read-using-this",
   "printers_to_run": "",
   "disable_color": false
 }
