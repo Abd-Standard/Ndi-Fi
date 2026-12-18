@@ -6,6 +6,15 @@
   "description": "Shared, framework-agnostic UI pieces for Ndi-Fi",
   "scripts": {
     "test": "node --test",
+    "test:anvil": "node --test test/anvil-smoke.test.js",
     "validate:env": "node scripts/validate-env.js"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.59.0",
+    "viem": "^2.21.0",
+    "wagmi": "^2.12.0"
+  },
+  "devDependencies": {
+    "anvil": "^0.0.0"
   }
 }

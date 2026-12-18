@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  WEB_DIR_CANDIDATES: "web frontend app"
+  WEB_DIR_CANDIDATES: "apps/web web frontend app"
   NODE_VERSION: "20"
   # How long build outputs are kept. Documented in CONTRIBUTING.md.
   ARTIFACT_RETENTION_DAYS: 14
@@ -68,15 +68,26 @@ jobs:
       - name: Install dependencies
         if: steps.kind.outputs.build == 'true'
         run: |
-          if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile
+          if [ -f pnpm-lock.yaml ] || [ -f ../../pnpm-lock.yaml ]; then
+            corepack enable && pnpm install --frozen-lockfile
           elif [ -f yarn.lock ]; then corepack enable && yarn install --frozen-lockfile
           elif [ -f package-lock.json ]; then npm ci
           else npm install
           fi
 
+      - name: Lint
+        if: steps.kind.outputs.build == 'true'
+        run: |
+          if node -e 'process.exit(require("./package.json").scripts?.lint ? 0 : 1)'; then
+            if [ -f pnpm-lock.yaml ] || [ -f ../../pnpm-lock.yaml ]; then pnpm run lint; else npm run lint; fi
+          else
+            echo "No lint script in package.json: skipping lint."
+          fi
+
       - name: Build
         if: steps.kind.outputs.build == 'true'
-        run: npm run build
+        run: |
+          if [ -f pnpm-lock.yaml ] || [ -f ../../pnpm-lock.yaml ]; then pnpm run build; else npm run build; fi
 
       - name: Locate build output
         id: out
@@ -89,13 +100,13 @@ jobs:
             echo "path=${WEB_DIR}/" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          for d in dist build out .next; do
+          for d in .next dist build out; do
             if [ -d "$d" ]; then
               echo "path=${WEB_DIR}/$d" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done
-          echo "error: no build output found (looked for dist/, build/, out/, .next/)" >&2
+          echo "error: no build output found (looked for .next/, dist/, build/, out/)" >&2
           exit 1
 
       - name: Upload web build artifact
@@ -107,5 +118,6 @@ jobs:
             !${{ needs.detect.outputs.dir }}/node_modules/**
             !${{ needs.detect.outputs.dir }}/test/**
             !${{ needs.detect.outputs.dir }}/**/*.test.js
+            !${{ needs.detect.outputs.dir }}/.next/cache/**
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}

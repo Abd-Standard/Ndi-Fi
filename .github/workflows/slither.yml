@@ -46,9 +46,9 @@ jobs:
           target: "src/"
           slither-config: "slither.config.json"
           sarif: results.sarif
-          # Fail only on new high/medium findings; informational and low
+          # Fail on high/medium findings; informational and low
           # are reported but do not break the build.
-          fail-on: high
+          fail-on: medium
         continue-on-error: true  # always upload SARIF even on failure
 
       - name: Upload SARIF to GitHub Security tab
