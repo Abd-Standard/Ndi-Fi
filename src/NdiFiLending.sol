@@ -14,6 +14,15 @@ import {AggregatorV3Interface} from
 /// @notice Collateralized lending market backed by liquidity in `NdiFiVault`.
 /// @dev Loan terms and collateral parameters are configured by the owner via `initialize` and the setter functions.
 contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
+    /// @notice Thrown when a Chainlink feed answer is not positive.
+    error PriceError();
+    /// @notice Thrown when a Chainlink feed round is incomplete (`answeredInRound < roundId`).
+    error IncompleteRound();
+    /// @notice Thrown when a Chainlink feed answer is older than its staleness threshold.
+    error StalePrice();
+    /// @notice Thrown when a close factor outside the allowed range is configured.
+    error InvalidCloseFactor();
+
     /// @notice Loan record for a borrower.
     /// @dev `collateralAmount` is the token amount locked for this loan, not a USD value.
     struct Loan {
@@ -32,6 +41,18 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
 
     /// @notice Configuration for a supported collateral token, including its Chainlink price feed.
     mapping(address => CollateralToken) public supportedCollateralTokens;
+
+    /// @notice Maximum age in seconds of a price feed answer before it is considered stale.
+    mapping(address => uint256) public feedStalenessThreshold;
+
+    /// @notice Default staleness threshold applied to newly added feeds (1 day).
+    uint256 public constant DEFAULT_STALENESS_THRESHOLD = 1 days;
+
+    /// @notice Maximum repayable share of outstanding debt per liquidation, in basis points.
+    uint256 public closeFactor = 5000;
+
+    /// @notice Pending owner proposed by the current owner in the two-step transfer flow.
+    address public pendingOwner;
 
     /// @notice List of collateral tokens currently accepted by the market.
     address[] public supportedCollateralTokenAddresses;
@@ -115,6 +136,27 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
     /// @param newRate New origination fee rate in basis points.
     event OriginationFeeRateUpdated(uint256 oldRate, uint256 newRate);
 
+    /// @notice Emitted when a two-step ownership transfer is proposed.
+    /// @param previousOwner Current owner proposing the transfer.
+    /// @param newOwner Proposed new owner.
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+
+    /// @notice Emitted when ownership is transferred (including renouncement).
+    /// @param previousOwner Previous owner.
+    /// @param newOwner New owner.
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    /// @notice Emitted when a feed's staleness threshold is updated.
+    /// @param feed Address of the price feed.
+    /// @param oldThreshold Previous threshold in seconds.
+    /// @param newThreshold New threshold in seconds.
+    event FeedStalenessThresholdUpdated(address indexed feed, uint256 oldThreshold, uint256 newThreshold);
+
+    /// @notice Emitted when the liquidation close factor is updated.
+    /// @param oldCloseFactor Previous close factor in basis points.
+    /// @param newCloseFactor New close factor in basis points.
+    event CloseFactorUpdated(uint256 oldCloseFactor, uint256 newCloseFactor);
+
     /// @notice Emitted once when the market parameters are initialized.
     /// @param collateralFactor Initial loan-to-value percentage.
     /// @param liquidationThreshold Initial liquidation threshold percentage.
@@ -161,6 +203,65 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         supportedCollateralTokens[_tokenAddress] =
             CollateralToken({tokenAddress: _tokenAddress, priceFeed: AggregatorV3Interface(_priceFeedAddress)});
         supportedCollateralTokenAddresses.push(_tokenAddress);
+
+        if (feedStalenessThreshold[_priceFeedAddress] == 0) {
+            feedStalenessThreshold[_priceFeedAddress] = DEFAULT_STALENESS_THRESHOLD;
+        }
+    }
+
+    /// @notice Sets the staleness threshold for a price feed.
+    /// @dev Only callable by the owner. A threshold of zero disables the staleness check for that feed.
+    /// @param _feed Address of the Chainlink price feed.
+    /// @param _threshold Maximum age in seconds of a valid answer.
+    function setFeedStalenessThreshold(address _feed, uint256 _threshold) external onlyOwner {
+        require(_feed != address(0), "Invalid price feed address");
+        uint256 oldThreshold = feedStalenessThreshold[_feed];
+        feedStalenessThreshold[_feed] = _threshold;
+        emit FeedStalenessThresholdUpdated(_feed, oldThreshold, _threshold);
+    }
+
+    /// @notice Sets the maximum share of debt repayable per liquidation.
+    /// @dev Only callable by the owner. Must be between 1 and 10,000 basis points.
+    /// @param _closeFactor New close factor in basis points.
+    function setCloseFactor(uint256 _closeFactor) external onlyOwner {
+        if (_closeFactor == 0 || _closeFactor > BASIS_POINTS) revert InvalidCloseFactor();
+        uint256 oldCloseFactor = closeFactor;
+        closeFactor = _closeFactor;
+        emit CloseFactorUpdated(oldCloseFactor, _closeFactor);
+    }
+
+    /// @notice Proposes a new owner for the two-step ownership transfer.
+    /// @dev Only callable by the current owner. Emits `OwnershipTransferStarted`.
+    /// @param _newOwner Address proposed as the new owner.
+    function proposeOwner(address _newOwner) external onlyOwner {
+        require(_newOwner != address(0), "Invalid new owner");
+        pendingOwner = _newOwner;
+        emit OwnershipTransferStarted(owner(), _newOwner);
+    }
+
+    /// @notice Accepts a pending ownership transfer.
+    /// @dev Only callable by the pending owner. Emits `OwnershipTransferred`.
+    function acceptOwner() external {
+        require(msg.sender == pendingOwner, "Not pending owner");
+        address previousOwner = owner();
+        pendingOwner = address(0);
+        _transferOwnership(msg.sender);
+        emit OwnershipTransferred(previousOwner, msg.sender);
+    }
+
+    /// @notice Revokes a pending ownership transfer proposal.
+    /// @dev Only callable by the current owner.
+    function revokePendingOwner() external onlyOwner {
+        pendingOwner = address(0);
+    }
+
+    /// @notice Renounces ownership and clears any pending ownership proposal.
+    /// @dev Only callable by the current owner. Emits `OwnershipTransferred`.
+    function renounceOwnership() public override onlyOwner {
+        pendingOwner = address(0);
+        address previousOwner = owner();
+        _transferOwnership(address(0));
+        emit OwnershipTransferred(previousOwner, address(0));
     }
 
     /// @notice Removes a collateral token from the supported set.
@@ -339,7 +440,7 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         uint256 collateralValue = getCollateralValue(msg.sender);
         uint256 maxLoanValue = (collateralValue * collateralFactor) / 100;
 
-        uint256 lendingTokenPrice = _getLatestPrice(lendingTokenPriceFeed);
+        uint256 lendingTokenPrice = _getLatestPrice(address(lendingTokenPriceFeed));
         uint256 lendingDecimals = ERC20(address(lendingToken)).decimals();
         uint256 requestedLoanValue = (_amount * lendingTokenPrice) / (10 ** lendingDecimals);
 
@@ -426,8 +527,9 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         _safeTransferFrom(lendingToken, msg.sender, address(this), _amount);
     }
 
-    /// @notice Liquidates an undercollateralized loan and seizes the borrower's collateral.
-    /// @dev Only callable by the owner; the liquidator must repay the outstanding debt first.
+    /// @notice Liquidates an undercollateralized loan, repaying up to the close factor of the debt.
+    /// @dev Only callable by the owner; the liquidator repays the capped debt and receives proportional
+    /// collateral plus the liquidation penalty bonus. The loan stays active unless fully repaid.
     /// @param _borrower Address of the borrower whose loan is liquidated.
     function liquidateLoan(address _borrower) external onlyLiquidator nonReentrant onlyInitialized {
         Loan storage loan = loans[_borrower];
@@ -437,24 +539,37 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         require(healthFactor < 100, "Loan is not liquidatable");
 
         uint256 totalDebt = loan.principal + loan.originationFee;
-        uint256 totalDebtValue =
-            (totalDebt * _getLatestPrice(lendingTokenPriceFeed)) / (10 ** ERC20(address(lendingToken)).decimals());
+        uint256 maxRepay = (totalDebt * closeFactor) / BASIS_POINTS;
+        uint256 repayAmount = maxRepay > totalDebt ? totalDebt : maxRepay;
+        require(repayAmount > 0, "Repay amount too small");
 
-        uint256 penaltyValue = (totalDebtValue * liquidationPenalty) / BASIS_POINTS;
-        uint256 collateralToSeizeValue = totalDebtValue + penaltyValue;
+        uint256 lendingDecimals = ERC20(address(lendingToken)).decimals();
+        uint256 repayValue = (repayAmount * _getLatestPrice(address(lendingTokenPriceFeed))) / (10 ** lendingDecimals);
+
+        uint256 penaltyValue = (repayValue * liquidationPenalty) / BASIS_POINTS;
+        uint256 collateralToSeizeValue = repayValue + penaltyValue;
 
         // Get collateral addresses sorted by value
         address[] memory sortedCollateral = _sortCollateral(_borrower);
 
         // Update global accounting & loan state before external interactions (CEI ordering)
-        totalBorrowed -= loan.principal;
+        uint256 principalRepaid = (repayAmount * loan.principal) / totalDebt;
+        if (principalRepaid > loan.principal) {
+            principalRepaid = loan.principal;
+        }
+        totalBorrowed -= principalRepaid;
 
-        loan.isActive = false;
-        loan.principal = 0;
-        loan.originationFee = 0;
+        uint256 feeRepaid = repayAmount - principalRepaid;
+        loan.principal -= principalRepaid;
+        loan.originationFee = loan.originationFee > feeRepaid ? loan.originationFee - feeRepaid : 0;
+
+        bool fullyRepaid = loan.principal == 0 && loan.originationFee == 0;
+        if (fullyRepaid) {
+            loan.isActive = false;
+        }
 
         // Repay debt (transfer lending token from liquidator to this contract)
-        _safeTransferFrom(lendingToken, msg.sender, address(this), totalDebt);
+        _safeTransferFrom(lendingToken, msg.sender, address(this), repayAmount);
 
         uint256 seizedValue = 0;
 
@@ -468,7 +583,7 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
             }
         }
 
-        emit LoanLiquidated(_borrower, msg.sender, seizedValue, totalDebt);
+        emit LoanLiquidated(_borrower, msg.sender, seizedValue, repayAmount);
     }
 
     function _sortCollateral(address _user) internal view returns (address[] memory) {
@@ -506,11 +621,33 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
         return lockedCollateral[_user][_tokenAddress];
     }
 
+    /// @dev Reads a Chainlink feed, validating round completeness, staleness and positivity,
+    /// then normalizes the answer to 18 decimals.
     function _getLatestPrice(AggregatorV3Interface priceFeed) internal view returns (uint256) {
-        (, int256 price,,,) = priceFeed.latestRoundData();
-        require(price > 0, "Invalid price");
-        // Price is returned with 8 decimals, so we convert it to 18 decimals
-        return uint256(price) * 1e10;
+        (uint80 roundId, int256 answer, , uint256 updatedAt, uint80 answeredInRound) = priceFeed.latestRoundData();
+
+        if (answeredInRound < roundId) revert IncompleteRound();
+        if (answer <= 0) revert PriceError();
+
+        uint256 threshold = feedStalenessThreshold[address(priceFeed)];
+        if (threshold == 0) {
+            threshold = DEFAULT_STALENESS_THRESHOLD;
+        }
+        if (updatedAt == 0 || block.timestamp - updatedAt > threshold) revert StalePrice();
+
+        uint8 feedDecimals = priceFeed.decimals();
+        uint256 normalized = uint256(answer);
+        if (feedDecimals < 18) {
+            normalized = normalized * (10 ** (18 - feedDecimals));
+        } else if (feedDecimals > 18) {
+            normalized = normalized / (10 ** (feedDecimals - 18));
+        }
+        return normalized;
+    }
+
+    /// @dev Overload accepting a feed address, used for the immutable lending token feed.
+    function _getLatestPrice(address priceFeedAddress) internal view returns (uint256) {
+        return _getLatestPrice(AggregatorV3Interface(priceFeedAddress));
     }
 
     /// @dev Performs an ERC-20 transfer and reverts if it returns false.
@@ -574,7 +711,7 @@ contract NdiFiLending is Ownable, ReentrancyGuard, Pausable {
             return 0;
         }
         uint256 loanAmount = loan.principal;
-        uint256 tokenPrice = _getLatestPrice(lendingTokenPriceFeed);
+        uint256 tokenPrice = _getLatestPrice(address(lendingTokenPriceFeed));
         uint256 lendingDecimals = ERC20(address(lendingToken)).decimals();
         return (loanAmount * tokenPrice) / (10 ** lendingDecimals);
     }

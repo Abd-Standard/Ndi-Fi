@@ -23,6 +23,9 @@ contract NdiFiVault is ERC4626, Ownable {
     /// @notice Contract allowed to call `withdrawForLoan`.
     address public authorizedLendingContract;
 
+    /// @notice Address that has been proposed to become the next owner.
+    address public pendingOwner;
+
     /// @dev Thrown when a user action is attempted during maintenance.
     error underMaintenance();
 
@@ -72,6 +75,16 @@ contract NdiFiVault is ERC4626, Ownable {
     /// @param oldContract Previously authorized lending contract.
     /// @param newContract Newly authorized lending contract.
     event LendingContractUpdated(address indexed oldContract, address indexed newContract);
+
+    /// @notice Emitted when a new owner is proposed.
+    /// @param previousOwner Current owner proposing the transfer.
+    /// @param newOwner Address proposed as the next owner.
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+
+    /// @notice Emitted when ownership is transferred to a new owner.
+    /// @param previousOwner Address that previously owned the contract.
+    /// @param newOwner Address that now owns the contract.
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     modifier notUnderMaintenance() {
         if (maintenanceOngoing == true) revert underMaintenance();
@@ -164,6 +177,38 @@ contract NdiFiVault is ERC4626, Ownable {
     }
 
     //ADMIN FUNCTIONS
+    /// @notice Proposes `newOwner` as the next owner of the contract.
+    /// @dev Only callable by the owner; the proposal must be accepted via `acceptOwner`.
+    /// @param newOwner Address proposed as the next owner.
+    function proposeOwner(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert invalidAddress();
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner(), newOwner);
+    }
+
+    /// @notice Accepts a pending ownership transfer.
+    /// @dev Only callable by the pending owner.
+    function acceptOwner() external {
+        if (msg.sender != pendingOwner) revert onlyOwnerAction();
+        address previousOwner = owner();
+        pendingOwner = address(0);
+        _transferOwnership(msg.sender);
+        emit OwnershipTransferred(previousOwner, msg.sender);
+    }
+
+    /// @notice Revokes a pending ownership transfer proposal.
+    /// @dev Only callable by the owner.
+    function revokePendingOwner() external onlyOwner {
+        pendingOwner = address(0);
+    }
+
+    /// @notice Renounces ownership and clears any pending ownership proposal.
+    /// @dev Only callable by the owner.
+    function renounceOwnership() public override onlyOwner {
+        pendingOwner = address(0);
+        super.renounceOwnership();
+    }
+
     /// @notice Pauses deposits, withdrawals, mints and redeems.
     /// @dev Only callable by the owner.
     function pauseVault() public onlyOwner {

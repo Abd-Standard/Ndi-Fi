@@ -5,7 +5,7 @@ import {Test, console} from "forge-std/Test.sol";
 import {NdiFiVault} from "../src/NdiFiVault.sol";
 import {ERC20} from "lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
 import {Ownable} from "lib/openzeppelin-contracts/contracts/access/Ownable.sol";
-//you didn't use the Ownable contract you imported or is there another reason this is here??
+import {Ownable2Step} from "lib/openzeppelin-contracts/contracts/access/Ownable2Step.sol";
 
 // Simple mintable ERC20
 contract MockERC20 is ERC20 {
@@ -17,6 +17,9 @@ contract MockERC20 is ERC20 {
 }
 
 contract NdiFiVaultTest is Test {
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
     NdiFiVault public vault;
     MockERC20 public mockDai;
     address public admin;
@@ -332,6 +335,78 @@ contract NdiFiVaultTest is Test {
         mockDai.approve(address(vault), 1 * 1e18);
         vm.expectRevert("stakingCapExceeded()");
         vault.deposit(1 * 1e18, user);
+    }
+
+    // ----------------------------------
+    // Two-step ownership transfer
+    // ----------------------------------
+    function testProposeOwnerEmitsEvent() public {
+        vm.expectEmit(true, true, false, false, address(vault));
+        emit OwnershipTransferStarted(admin, user);
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
+        assertEq(vault.owner(), admin);
+    }
+
+    function testAcceptOwnerCompletesTransfer() public {
+        vault.proposeOwner(user);
+
+        vm.expectEmit(true, true, false, false, address(vault));
+        emit OwnershipTransferred(admin, user);
+        vm.prank(user);
+        vault.acceptOwner();
+
+        assertEq(vault.owner(), user);
+        assertEq(vault.pendingOwner(), address(0));
+    }
+
+    function testRevokePendingOwnerClearsProposal() public {
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
+
+        vault.revokePendingOwner();
+        assertEq(vault.pendingOwner(), address(0));
+        assertEq(vault.owner(), admin);
+
+        // Pending owner can no longer accept after revocation.
+        vm.prank(user);
+        vm.expectRevert();
+        vault.acceptOwner();
+    }
+
+    function testRenounceOwnershipClearsPendingOwner() public {
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
+
+        vault.renounceOwnership();
+        assertEq(vault.owner(), address(0));
+        assertEq(vault.pendingOwner(), address(0));
+    }
+
+    function testRevert_ProposeOwnerByNonOwner() public {
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        vault.proposeOwner(user);
+    }
+
+    function testRevert_RevokePendingOwnerByNonOwner() public {
+        vault.proposeOwner(user);
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        vault.revokePendingOwner();
+    }
+
+    function testRevert_AcceptOwnerByNonPendingOwner() public {
+        vault.proposeOwner(user);
+        vm.prank(attacker);
+        vm.expectRevert();
+        vault.acceptOwner();
+    }
+
+    function testRevert_AcceptOwnerWithoutProposal() public {
+        vm.prank(user);
+        vm.expectRevert();
+        vault.acceptOwner();
     }
 }
 
