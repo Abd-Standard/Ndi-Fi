@@ -2,6 +2,7 @@ name: Deployment Monitoring
 
 # This workflow fires after a deployment workflow completes, or can be
 # triggered manually to test alerting.
+# Note: Issues #310, #312, #316 were resolved by commit c55b976 (Rust formatting fix).
 on:
   workflow_run:
     workflows: ["Stellar (Soroban)"]
