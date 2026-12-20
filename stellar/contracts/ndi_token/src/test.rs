@@ -357,7 +357,8 @@ fn storage_footprint_report() {
     let s = setup();
     let user = Address::generate(&s.e);
     s.token.mint(&user, &(1_000 * UNIT));
-    s.token.distribute_reward(&user, &(5 * UNIT), &String::from_str(&s.e, "footprint"));
+    s.token
+        .distribute_reward(&user, &(5 * UNIT), &String::from_str(&s.e, "footprint"));
 
     let persistent = s.e.storage().persistent().len();
     let temporary = s.e.storage().temporary().len();

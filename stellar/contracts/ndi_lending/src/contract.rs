@@ -534,7 +534,8 @@ impl NdiLending {
     /// Second step of a two-step admin transfer. Only the pending admin may
     /// accept, and must authorise the call.
     pub fn accept_admin(e: &Env) {
-        let pending = read_pending_admin(e).unwrap_or_else(|| fail(e, LendingError::NoPendingAdmin));
+        let pending =
+            read_pending_admin(e).unwrap_or_else(|| fail(e, LendingError::NoPendingAdmin));
         pending.require_auth();
         let old_admin = ownable::get_owner(e);
         ownable::set_owner(e, &pending);

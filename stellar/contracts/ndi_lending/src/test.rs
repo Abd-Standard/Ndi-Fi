@@ -510,12 +510,7 @@ fn set_admin_and_upgrade_require_admin() {
     sign_as(&s, &attacker, "set_admin", (&new_admin,).into_val(&s.e));
     assert!(s.vault.try_set_admin(&new_admin).is_err());
 
-    sign_as(
-        &s,
-        &attacker,
-        "upgrade",
-        (&wasm_hash,).into_val(&s.e),
-    );
+    sign_as(&s, &attacker, "upgrade", (&wasm_hash,).into_val(&s.e));
     assert!(s.vault.try_upgrade(&wasm_hash).is_err());
 
     s.e.mock_all_auths();
@@ -606,9 +601,7 @@ fn storage_footprint_is_packed() {
     // Count persistent entries and total serialized bytes held by the contract.
     let mut entries: u32 = 0;
     let mut bytes: u32 = 0;
-    for (key, val) in s.e.as_contract(&s.id, || {
-        s.e.storage().persistent().iter()
-    }) {
+    for (key, val) in s.e.as_contract(&s.id, || s.e.storage().persistent().iter()) {
         entries += 1;
         bytes += key.to_xdr(&s.e).len() + val.to_xdr(&s.e).len();
     }
@@ -619,6 +612,9 @@ fn storage_footprint_is_packed() {
         entries,
         bytes
     );
-    assert!(entries <= 8, "expected packed storage, got {entries} entries");
+    assert!(
+        entries <= 8,
+        "expected packed storage, got {entries} entries"
+    );
     assert!(bytes < 2_000, "expected compact storage, got {bytes} bytes");
 }

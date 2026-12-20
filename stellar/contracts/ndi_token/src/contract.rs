@@ -286,7 +286,9 @@ impl NdiToken {
     #[only_owner]
     pub fn propose_admin(e: &Env, new_admin: Address) {
         let current = ownable::get_owner(e);
-        e.storage().temporary().set(&DataKey::PendingAdmin, &new_admin);
+        e.storage()
+            .temporary()
+            .set(&DataKey::PendingAdmin, &new_admin);
         e.storage().temporary().extend_ttl(
             &DataKey::PendingAdmin,
             PERSISTENT_TTL_THRESHOLD,
