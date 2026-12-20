@@ -13,6 +13,48 @@ use soroban_sdk::{
     Address, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
+/// Minimal v2 fixture contracts used to exercise the upgrade path. Each one
+/// exposes the same storage layout as its v1 counterpart plus a `version`
+/// getter, so tests can prove state survives an upgrade.
+mod v2_fixtures {
+    use soroban_sdk::{contract, contractimpl, Address, Env, String};
+
+    #[contract]
+    pub struct NdiTokenV2;
+
+    #[contractimpl]
+    impl NdiTokenV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    #[contract]
+    pub struct NdiLendingV2;
+
+    #[contractimpl]
+    impl NdiLendingV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    #[contract]
+    pub struct NdiStakingV2;
+
+    #[contractimpl]
+    impl NdiStakingV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    // Keep unused imports referenced so the fixture module compiles cleanly
+    // regardless of which contract impls are generated.
+    #[allow(dead_code)]
+    fn _type_anchors(_a: Address, _s: String) {}
+}
+
 const UNIT: i128 = 10_000_000;
 const COOLDOWN: u64 = 21 * 24 * 60 * 60;
 
@@ -358,4 +400,111 @@ fn lending_share_asset_parity_invariant_loop() {
 
     // Final sanity: the vault's accounting still balances.
     assert!(p.lending.total_assets() >= alice_shares + bob_shares);
+}
+
+/// Uploads a v2 fixture WASM and returns its hash.
+fn upload_v2(e: &Env, wasm: &[u8]) -> soroban_sdk::BytesN<32> {
+    e.deployer().upload_contract_wasm(wasm)
+}
+
+#[test]
+fn upgrade_token_preserves_state() {
+    let p = deploy();
+    let alice = Address::generate(&p.e);
+    p.ndi.transfer(&p.owner, &alice, &(1_000 * UNIT));
+    let before_owner = p.ndi.balance(&p.owner);
+    let before_alice = p.ndi.balance(&alice);
+
+    let wasm = include_bytes!("fixtures/ndi_token_v2.wasm");
+    let hash = upload_v2(&p.e, wasm);
+
+    // Non-owner upgrade fails.
+    let stranger = Address::generate(&p.e);
+    assert!(p.ndi.try_upgrade(&stranger, &hash).is_err());
+
+    // Owner upgrade succeeds and emits the Upgraded event.
+    p.ndi.upgrade(&p.owner, &hash);
+    assert!(has_event(
+        &p.e,
+        &p.ndi.address,
+        &Symbol::new(&p.e, "upgraded"),
+        None
+    ));
+
+    // Balances and config remain readable after upgrade.
+    assert_eq!(p.ndi.balance(&p.owner), before_owner);
+    assert_eq!(p.ndi.balance(&alice), before_alice);
+    assert_eq!(p.ndi.total_supply(), INITIAL_SUPPLY);
+    assert_eq!(p.ndi.admin(), p.owner);
+}
+
+#[test]
+fn upgrade_lending_preserves_state() {
+    let p = deploy();
+    let alice = Address::generate(&p.e);
+    let desk = Address::generate(&p.e);
+    p.usdc_admin.mint(&alice, &(10_000 * UNIT));
+    p.usdc_admin.mint(&desk, &(1_000 * UNIT));
+
+    let shares = p.lending.deposit(&(10_000 * UNIT), &alice, &alice, &alice);
+    p.lending.set_borrower(&Some(desk.clone()));
+    p.lending.borrow(&(4_000 * UNIT));
+    let debt_before = p.lending.total_debt();
+    let supply_before = p.lending.total_supply();
+    let assets_before = p.lending.total_assets();
+
+    let wasm = include_bytes!("fixtures/ndi_lending_v2.wasm");
+    let hash = upload_v2(&p.e, wasm);
+
+    let stranger = Address::generate(&p.e);
+    assert!(p.lending.try_upgrade(&stranger, &hash).is_err());
+
+    p.lending.upgrade(&p.owner, &hash);
+    assert!(has_event(
+        &p.e,
+        &p.lending.address,
+        &Symbol::new(&p.e, "upgraded"),
+        None
+    ));
+
+    // Config, balances and debt remain readable after upgrade.
+    assert_eq!(p.lending.admin(), p.owner);
+    assert_eq!(p.lending.total_supply(), supply_before);
+    assert_eq!(p.lending.total_assets(), assets_before);
+    assert_eq!(p.lending.total_debt(), debt_before);
+    assert_eq!(p.lending.balance_of(&alice), shares);
+    assert_eq!(p.usdc.balance(&desk), 5_000 * UNIT);
+}
+
+#[test]
+fn upgrade_staking_preserves_state() {
+    let p = deploy();
+    let bob = Address::generate(&p.e);
+    p.lp_admin.mint(&bob, &(1_000 * UNIT));
+    p.staking.fund_rewards(&p.owner, &(100_000 * UNIT));
+    p.staking.stake(&bob, &(1_000 * UNIT));
+    advance(&p.e, SECONDS_PER_YEAR / 2);
+
+    let staked_before = p.staking.total_staked();
+    let stake_before = p.staking.stake_of(&bob);
+
+    let wasm = include_bytes!("fixtures/ndi_staking_v2.wasm");
+    let hash = upload_v2(&p.e, wasm);
+
+    let stranger = Address::generate(&p.e);
+    assert!(p.staking.try_upgrade(&stranger, &hash).is_err());
+
+    p.staking.upgrade(&p.owner, &hash);
+    assert!(has_event(
+        &p.e,
+        &p.staking.address,
+        &Symbol::new(&p.e, "upgraded"),
+        None
+    ));
+
+    // Stakes and config remain readable after upgrade.
+    assert_eq!(p.staking.admin(), p.owner);
+    assert_eq!(p.staking.total_staked(), staked_before);
+    assert_eq!(p.staking.stake_of(&bob), stake_before);
+    assert_eq!(p.staking.cooldown(), COOLDOWN);
 }

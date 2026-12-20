@@ -1,7 +1,11 @@
 use soroban_sdk::contracterror;
 
-/// Errors raised by the NdiStaking contract. OpenZeppelin modules use their
-/// own codes (pausable 1000+, ownable 2100+), so these stay below 100.
+/// Errors raised by the NdiStaking contract.
+///
+/// Codes follow the central error-code scheme documented in
+/// `docs/ERROR_CATALOGUE.md`: this contract owns the 1..=99 range, and
+/// OpenZeppelin modules use their own codes (pausable 1000+, ownable 2100+),
+/// so these stay below 100.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]

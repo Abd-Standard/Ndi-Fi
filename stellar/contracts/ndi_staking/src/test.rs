@@ -112,6 +112,15 @@ fn reward_math() {
 }
 
 #[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.staking.version(),
+        soroban_sdk::String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn constructor_stores_config() {
     let s = setup();
     let cfg = s.staking.config();
