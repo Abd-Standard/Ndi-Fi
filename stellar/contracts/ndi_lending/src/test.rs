@@ -549,7 +549,7 @@ fn two_step_admin_transfer() {
     assert!(s.vault.try_accept_admin().is_err());
 
     sign_as(&s, &new_admin, "accept_admin", ().into_val(&s.e));
-    s.vault.accept_admin();
+    s.vault.accept_admin().unwrap();
     assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
     assert_eq!(s.vault.pending_admin(), None);
 
@@ -621,4 +621,152 @@ fn storage_footprint_is_packed() {
     );
     assert!(entries <= 8, "expected packed storage, got {entries} entries");
     assert!(bytes < 2_000, "expected compact storage, got {bytes} bytes");
+}
+
+// Issue #373: Test two-segment accrual with rate change
+#[test]
+fn two_segment_accrual_with_rate_change() {
+    let s = setup();
+    deposit(&s, 1_000 * UNIT);
+    s.vault.set_borrower(&Some(s.borrower.clone()));
+    
+    // Borrow at 10% APR (RATE = 1_000_000)
+    s.vault.borrow(&(100 * UNIT));
+    let initial_debt = 100 * UNIT;
+    
+    // Advance time by half a year at 10% APR
+    let half_year = SECONDS_PER_YEAR / 2;
+    advance(&s, half_year);
+    
+    // Calculate first segment interest: 100 * 0.10 * 0.5 = 5
+    let first_segment_interest = 5 * UNIT;
+    let debt_after_first_segment = initial_debt + first_segment_interest;
+    
+    // Change rate to 20% APR (2_000_000)
+    let new_rate = 2_000_000;
+    s.vault.set_interest_rate(&new_rate);
+    
+    // The debt should now have the first segment interest capitalized
+    let debt_after_rate_change = s.vault.total_debt();
+    assert!(
+        (debt_after_rate_change - debt_after_first_segment).abs() <= 1,
+        "Debt after rate change should be ~105 UNIT"
+    );
+    
+    // Advance time by another half year at 20% APR
+    advance(&s, half_year);
+    
+    // Calculate second segment interest: 105 * 0.20 * 0.5 = 10.5
+    let second_segment_interest = (105 * UNIT * 20) / 200; // 10.5 UNIT
+    let expected_total_debt = debt_after_first_segment + second_segment_interest;
+    
+    let final_debt = s.vault.total_debt();
+    
+    // Allow for rounding differences
+    assert!(
+        (final_debt - expected_total_debt).abs() <= 2,
+        "Final debt {} should be close to expected {}",
+        final_debt,
+        expected_total_debt
+    );
+}
+
+// Issue #373: Test InvalidRate above MAX_RATE
+#[test]
+fn invalid_rate_above_max() {
+    let s = setup();
+    let invalid_rate = crate::interest::MAX_RATE + 1;
+    
+    assert_eq!(
+        s.vault.try_set_interest_rate(&invalid_rate),
+        Err(Ok(LendingError::InvalidRate))
+    );
+}
+
+// Issue #373: Test InvalidRate below 0
+#[test]
+fn invalid_rate_below_zero() {
+    let s = setup();
+    let invalid_rate = -1;
+    
+    assert_eq!(
+        s.vault.try_set_interest_rate(&invalid_rate),
+        Err(Ok(LendingError::InvalidRate))
+    );
+}
+
+// Issue #373: Test InterestRateUpdated event is emitted
+#[test]
+fn interest_rate_updated_event() {
+    let s = setup();
+    let old_rate = s.vault.interest_rate();
+    let new_rate = 2_000_000; // 20% APR
+    
+    s.vault.set_interest_rate(&new_rate);
+    
+    let expected = crate::InterestRateUpdated {
+        old_rate,
+        new_rate,
+    }
+    .to_xdr(&s.e, &s.id);
+    
+    assert!(
+        s.e.events().all().events().contains(&expected),
+        "InterestRateUpdated event should be emitted"
+    );
+}
+
+// Issue #375: Test propose_admin sets pending_admin
+#[test]
+fn propose_admin_sets_pending() {
+    let s = setup();
+    let new_admin = Address::generate(&s.e);
+    
+    // Initially no pending admin
+    assert_eq!(s.vault.pending_admin(), None);
+    
+    // Propose new admin
+    s.vault.propose_admin(&new_admin);
+    
+    // pending_admin should now return the proposed address
+    assert_eq!(s.vault.pending_admin(), Some(new_admin.clone()));
+    
+    // Owner should not have changed yet
+    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
+}
+
+// Issue #375: Test set_admin clears pending proposal
+#[test]
+fn set_admin_clears_pending() {
+    let s = setup();
+    let pending = Address::generate(&s.e);
+    let new_admin = Address::generate(&s.e);
+    
+    // Propose an admin first
+    s.vault.propose_admin(&pending);
+    assert_eq!(s.vault.pending_admin(), Some(pending.clone()));
+    
+    // Set a different admin directly
+    s.vault.set_admin(&new_admin);
+    
+    // pending_admin should now be None
+    assert_eq!(s.vault.pending_admin(), None);
+    assert_eq!(s.vault.get_owner(), Some(new_admin));
+}
+
+// Issue #375: Test accept_admin with no proposal returns typed error
+#[test]
+fn accept_admin_without_proposal_fails() {
+    let s = setup();
+    let random_address = Address::generate(&s.e);
+    
+    // No pending admin proposal exists
+    assert_eq!(s.vault.pending_admin(), None);
+    
+    // Try to accept admin without a proposal
+    sign_as(&s, &random_address, "accept_admin", ().into_val(&s.e));
+    let result = s.vault.try_accept_admin();
+    
+    // Should fail with NoPendingAdmin error
+    assert_eq!(result, Err(Ok(err(LendingError::NoPendingAdmin))));
 }
