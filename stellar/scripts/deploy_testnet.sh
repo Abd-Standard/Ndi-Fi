@@ -324,6 +324,27 @@ else
   log "NdiStaking: ${NDI_STAKING}"
 fi
 
+# 5b. Query and log the deployed contract version() view.
+contract_version() {
+  local contract_id="$1"
+  stellar contract invoke \
+    --id "${contract_id}" \
+    --source-account "${IDENTITY}" \
+    --network "${NETWORK}" \
+    -- version 2>/dev/null | tr -d '"'
+}
+
+for pair in "NdiToken:${NDI_TOKEN}" "NdiLending:${NDI_LENDING}" "NdiStaking:${NDI_STAKING}"; do
+  name="${pair%%:*}"
+  id="${pair#*:}"
+  ver="$(contract_version "${id}" || true)"
+  if [[ -n "${ver}" ]]; then
+    log "${name} version: ${ver} (${id})"
+  else
+    log "${name} version: unavailable (${id})"
+  fi
+done
+
 # 6. Record the deployment (public data only).
 mkdir -p "$(dirname "${OUT_FILE}")"
 TMP_FILE="${OUT_FILE}.tmp.$$"

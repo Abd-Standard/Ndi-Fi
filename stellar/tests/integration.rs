@@ -16,6 +16,48 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+/// Minimal v2 fixture contracts used to exercise the upgrade path. Each one
+/// exposes the same storage layout as its v1 counterpart plus a `version`
+/// getter, so tests can prove state survives an upgrade.
+mod v2_fixtures {
+    use soroban_sdk::{contract, contractimpl, Address, Env, String};
+
+    #[contract]
+    pub struct NdiTokenV2;
+
+    #[contractimpl]
+    impl NdiTokenV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    #[contract]
+    pub struct NdiLendingV2;
+
+    #[contractimpl]
+    impl NdiLendingV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    #[contract]
+    pub struct NdiStakingV2;
+
+    #[contractimpl]
+    impl NdiStakingV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    // Keep unused imports referenced so the fixture module compiles cleanly
+    // regardless of which contract impls are generated.
+    #[allow(dead_code)]
+    fn _type_anchors(_a: Address, _s: String) {}
+}
+
 const UNIT: i128 = 10_000_000;
 const COOLDOWN: u64 = 21 * 24 * 60 * 60;
 

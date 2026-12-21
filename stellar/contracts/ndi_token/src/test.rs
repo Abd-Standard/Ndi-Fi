@@ -49,6 +49,15 @@ fn sign_as(s: &Setup, signer: &Address, fn_name: &str, args: soroban_sdk::Vec<so
 }
 
 #[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.token.version(),
+        String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn constructor_sets_metadata_owner_and_initial_supply() {
     let s = setup();
     assert_eq!(s.token.name(), String::from_str(&s.e, "Ndi-Point"));

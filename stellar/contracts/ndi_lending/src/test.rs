@@ -91,6 +91,15 @@ fn advance(s: &Setup, seconds: u64) {
 }
 
 #[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.vault.version(),
+        String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn constructor_sets_config() {
     let s = setup();
     assert_eq!(s.vault.query_asset(), s.asset.address);

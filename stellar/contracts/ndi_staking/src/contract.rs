@@ -1,6 +1,6 @@
 use soroban_sdk::{
     contract, contractevent, contractimpl, contracttype, panic_with_error, token, Address, BytesN,
-    Env,
+    Env, String,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_contract_utils::{
@@ -557,6 +557,12 @@ impl NdiStaking {
         config(e)
     }
 
+    /// Returns the crate version this contract was built from.
+    pub fn version(e: &Env) -> String {
+        let _ = e;
+        env!("CARGO_PKG_VERSION").into()
+    }
+
     /// Returns the pending admin, if a two-step transfer is in flight.
     pub fn pending_admin(e: &Env) -> Option<Address> {
         read_pending_admin(e)
@@ -654,5 +660,47 @@ impl Upgradeable for NdiStaking {
             new_wasm_hash,
         }
         .publish(e);
+    }
+}
+
+#[cfg(test)]
+mod version_and_error_tests {
+    use super::*;
+    use crate::errors::StakingError;
+    use soroban_sdk::Env;
+
+    #[test]
+    fn version_returns_crate_version() {
+        let env = Env::default();
+        let version = NdiStaking::version(&env);
+        assert_eq!(version, String::from_str(&env, env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn error_codes_are_unique_and_in_range() {
+        let codes: [u32; 13] = [
+            StakingError::InvalidConfig as u32,
+            StakingError::InvalidAmount as u32,
+            StakingError::StakeOutOfRange as u32,
+            StakingError::AlreadyStaked as u32,
+            StakingError::NoActiveStake as u32,
+            StakingError::NoRewards as u32,
+            StakingError::UnstakeAlreadyRequested as u32,
+            StakingError::UnstakeNotRequested as u32,
+            StakingError::CooldownNotElapsed as u32,
+            StakingError::InsufficientRewardPool as u32,
+            StakingError::MathOverflow as u32,
+            StakingError::Unauthorized as u32,
+            StakingError::InvalidState as u32,
+        ];
+        for (i, code) in codes.iter().enumerate() {
+            assert!(
+                (1..=99).contains(code),
+                "error code {code} is outside the documented 1..=99 range"
+            );
+            for other in codes.iter().skip(i + 1) {
+                assert_ne!(code, other, "duplicate error code {code}");
+            }
+        }
     }
 }
