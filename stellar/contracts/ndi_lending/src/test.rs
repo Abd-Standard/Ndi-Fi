@@ -558,7 +558,7 @@ fn two_step_admin_transfer() {
     assert!(s.vault.try_accept_admin().is_err());
 
     sign_as(&s, &new_admin, "accept_admin", ().into_val(&s.e));
-    s.vault.accept_admin();
+    s.vault.accept_admin().unwrap();
     assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
     assert_eq!(s.vault.pending_admin(), None);
 
