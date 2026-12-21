@@ -516,6 +516,11 @@ impl NdiLending {
         read_pending_admin(e)
     }
 
+    /// Returns the crate version this contract was built from.
+    pub fn version(e: &Env) -> String {
+        env!("CARGO_PKG_VERSION").into()
+    }
+
     /// First step of a two-step admin transfer. Current owner only.
     #[only_owner]
     pub fn propose_admin(e: &Env, new_admin: Address) {
@@ -788,5 +793,47 @@ impl Upgradeable for NdiLending {
         }
         .publish(e);
         extend_instance(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::LendingError;
+
+    #[test]
+    fn version_returns_crate_version() {
+        let env = Env::default();
+        let version = NdiLending::version(&env);
+        assert_eq!(version, String::from_str(&env, env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn error_codes_are_unique_and_in_range() {
+        // Documented scheme: lending error codes live in 1..=99.
+        let codes = [
+            LendingError::InvalidCap as u32,
+            LendingError::InvalidRate as u32,
+            LendingError::InvalidAmount as u32,
+            LendingError::NoBorrower as u32,
+            LendingError::InsufficientLiquidity as u32,
+            LendingError::MathOverflow as u32,
+            LendingError::NoDebt as u32,
+            LendingError::DebtOutstanding as u32,
+            LendingError::DepositCapExceeded as u32,
+            LendingError::ZeroShares as u32,
+            LendingError::InsufficientShares as u32,
+            LendingError::ZeroAssets as u32,
+            LendingError::NoPendingAdmin as u32,
+        ];
+        for (i, code) in codes.iter().enumerate() {
+            assert!(
+                (1..=99).contains(code),
+                "error code {code} is outside the documented 1..=99 range"
+            );
+            for other in &codes[i + 1..] {
+                assert_ne!(code, other, "duplicate error code {code}");
+            }
+        }
     }
 }

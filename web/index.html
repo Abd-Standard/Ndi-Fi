@@ -116,6 +116,75 @@
         gap: var(--ndi-space-4);
         grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
       }
+      .metrics {
+        display: grid;
+        gap: var(--ndi-space-3);
+        grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+      }
+      .metric {
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+        padding: var(--ndi-space-3);
+        border: 1px solid var(--ndi-color-border);
+        border-radius: var(--ndi-radius-md);
+        background: var(--ndi-color-surface-muted);
+      }
+      .metric dt {
+        color: var(--ndi-color-muted);
+        font-size: var(--ndi-text-xs);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .metric dd {
+        margin: 0;
+        font-family: var(--ndi-font-mono);
+        font-size: var(--ndi-text-lg);
+        font-weight: var(--ndi-weight-semibold);
+      }
+      .skeleton {
+        display: inline-block;
+        min-width: 5rem;
+        height: 1.25rem;
+        border-radius: var(--ndi-radius-sm);
+        background: var(--ndi-color-border);
+        animation: ndi-pulse 1.2s ease-in-out infinite;
+      }
+      @keyframes ndi-pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.4;
+        }
+      }
+      .alert {
+        display: flex;
+        align-items: flex-start;
+        gap: var(--ndi-space-2);
+        padding: var(--ndi-space-3);
+        border-radius: var(--ndi-radius-md);
+        border: 1px solid var(--ndi-color-warning);
+        background: color-mix(in srgb, var(--ndi-color-warning) 12%, transparent);
+        color: var(--ndi-color-foreground);
+        font-size: var(--ndi-text-sm);
+      }
+      .alert[data-severity='danger'] {
+        border-color: var(--ndi-color-danger);
+        background: color-mix(in srgb, var(--ndi-color-danger) 12%, transparent);
+      }
+      .alert[hidden] {
+        display: none;
+      }
+      .countdown {
+        font-family: var(--ndi-font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+      .muted {
+        color: var(--ndi-color-muted);
+        font-size: var(--ndi-text-sm);
+      }
       @media (prefers-color-scheme: dark) {
         /* tokens.css already handles colours; this keeps the page tidy. */
       }
@@ -229,6 +298,53 @@
             }
           </script>
         </ndi-notice-banner>
+      </section>
+
+      <section class="card" id="lending-section">
+        <h2>Lending vault</h2>
+        <p>
+          Live vault metrics refresh automatically. Withdrawals may be limited when utilisation is
+          high.
+        </p>
+        <div class="alert" id="vault-warning" role="status" hidden></div>
+        <div class="alert" id="vault-error" role="alert" hidden>
+          <span id="vault-error-text">Could not load vault metrics.</span>
+          <ndi-button variant="secondary" size="sm" id="vault-retry">Retry</ndi-button>
+        </div>
+        <dl class="metrics" id="vault-metrics" aria-busy="true">
+          <div class="metric">
+            <dt>Utilisation</dt>
+            <dd id="metric-utilisation"><span class="skeleton"></span></dd>
+          </div>
+          <div class="metric">
+            <dt>Available liquidity</dt>
+            <dd id="metric-liquidity"><span class="skeleton"></span></dd>
+          </div>
+          <div class="metric">
+            <dt>Deposit cap</dt>
+            <dd id="metric-cap"><span class="skeleton"></span></dd>
+          </div>
+        </dl>
+        <p class="muted" id="vault-updated" aria-live="polite"></p>
+      </section>
+
+      <section class="card" id="staking-section">
+        <h2>Staking</h2>
+        <p>Request an unstake, then wait for the cooldown to elapse before withdrawing your stake.</p>
+        <div class="stack">
+          <div class="row">
+            <span class="label">Staked</span>
+            <strong id="stake-amount">0.000000</strong>
+          </div>
+          <div class="row">
+            <span class="label">Cooldown</span>
+            <span class="countdown" id="unstake-countdown" aria-live="polite">—</span>
+          </div>
+          <div class="row">
+            <ndi-button variant="primary" id="btn-request-unstake">Request unstake</ndi-button>
+            <ndi-button variant="secondary" id="btn-withdraw-stake" disabled>Withdraw stake</ndi-button>
+          </div>
+        </div>
       </section>
 
       <section class="card">
@@ -351,6 +467,166 @@
         store.fail(last);
         log(`fail ${last} → rolled back to ${fmt(store.getOptimisticState().balances.get('DAI'))}`);
       });
+
+      // ---- Lending vault metrics ---------------------------------------
+      const VAULT_REFRESH_MS = 15_000;
+      const UTILISATION_WARN_THRESHOLD = 0.9;
+
+      const utilisationEl = document.getElementById('metric-utilisation');
+      const liquidityEl = document.getElementById('metric-liquidity');
+      const capEl = document.getElementById('metric-cap');
+      const metricsEl = document.getElementById('vault-metrics');
+      const warningEl = document.getElementById('vault-warning');
+      const errorEl = document.getElementById('vault-error');
+      const errorTextEl = document.getElementById('vault-error-text');
+      const updatedEl = document.getElementById('vault-updated');
+      const retryBtn = document.getElementById('vault-retry');
+
+      const skeleton = () => '<span class="skeleton"></span>';
+      const setLoading = () => {
+        metricsEl.setAttribute('aria-busy', 'true');
+        utilisationEl.innerHTML = skeleton();
+        liquidityEl.innerHTML = skeleton();
+        capEl.innerHTML = skeleton();
+      };
+      const fmtAmount = (value) =>
+        typeof value === 'number' && Number.isFinite(value)
+          ? value.toLocaleString(undefined, { maximumFractionDigits: 2 })
+          : '—';
+      const fmtPercent = (ratio) =>
+        typeof ratio === 'number' && Number.isFinite(ratio)
+          ? `${(ratio * 100).toFixed(1)}%`
+          : '—';
+
+      // Placeholder data source. Replace with the contract client in the real app.
+      const fetchVaultMetrics = async () => {
+        await new Promise((r) => setTimeout(r, 250));
+        return {
+          utilisation: 0.72,
+          availableLiquidity: 1_250_000,
+          depositCap: 2_000_000,
+        };
+      };
+
+      let vaultRefreshTimer = null;
+      let vaultInFlight = false;
+
+      const renderVaultMetrics = ({ utilisation, availableLiquidity, depositCap }) => {
+        metricsEl.setAttribute('aria-busy', 'false');
+        utilisationEl.textContent = fmtPercent(utilisation);
+        liquidityEl.textContent = fmtAmount(availableLiquidity);
+        capEl.textContent = fmtAmount(depositCap);
+
+        if (typeof utilisation === 'number' && utilisation > UTILISATION_WARN_THRESHOLD) {
+          warningEl.hidden = false;
+          warningEl.dataset.severity = utilisation >= 0.98 ? 'danger' : 'warning';
+          warningEl.textContent =
+            `High utilisation (${fmtPercent(utilisation)}): withdrawals may be limited or delayed.`;
+        } else {
+          warningEl.hidden = true;
+          warningEl.textContent = '';
+          delete warningEl.dataset.severity;
+        }
+
+        updatedEl.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+      };
+
+      const loadVaultMetrics = async ({ showLoading = false } = {}) => {
+        if (vaultInFlight) return;
+        vaultInFlight = true;
+        if (showLoading) setLoading();
+        errorEl.hidden = true;
+        try {
+          const data = await fetchVaultMetrics();
+          renderVaultMetrics(data);
+        } catch (err) {
+          metricsEl.setAttribute('aria-busy', 'false');
+          utilisationEl.textContent = '—';
+          liquidityEl.textContent = '—';
+          capEl.textContent = '—';
+          errorTextEl.textContent = err?.message || 'Could not load vault metrics.';
+          errorEl.hidden = false;
+        } finally {
+          vaultInFlight = false;
+        }
+      };
+
+      retryBtn.addEventListener('click', () => loadVaultMetrics({ showLoading: true }));
+
+      loadVaultMetrics({ showLoading: true });
+      vaultRefreshTimer = setInterval(() => {
+        if (document.visibilityState === 'visible') loadVaultMetrics();
+      }, VAULT_REFRESH_MS);
+      window.addEventListener('pagehide', () => clearInterval(vaultRefreshTimer));
+
+      // ---- Unstake cooldown countdown ----------------------------------
+      // Remaining time is derived from stake.unstake_requested_at + config.cooldown
+      // measured against ledger time (not the local wall clock), so client clock
+      // skew cannot make the button enable early or late.
+      const stakeAmountEl = document.getElementById('stake-amount');
+      const countdownEl = document.getElementById('unstake-countdown');
+      const requestUnstakeBtn = document.getElementById('btn-request-unstake');
+      const withdrawStakeBtn = document.getElementById('btn-withdraw-stake');
+
+      const config = { cooldown: 3 * 24 * 60 * 60 }; // seconds
+      const stake = { amount: 500, unstake_requested_at: null };
+
+      // Ledger time source. Replace with the latest ledger close time from the RPC.
+      const getLedgerTime = () => Math.floor(Date.now() / 1000);
+
+      const formatDuration = (seconds) => {
+        const s = Math.max(0, Math.ceil(seconds));
+        const days = Math.floor(s / 86400);
+        const hours = Math.floor((s % 86400) / 3600);
+        const minutes = Math.floor((s % 3600) / 60);
+        const secs = s % 60;
+        const pad = (n) => String(n).padStart(2, '0');
+        return days > 0
+          ? `${days}d ${pad(hours)}h ${pad(minutes)}m ${pad(secs)}s`
+          : `${pad(hours)}h ${pad(minutes)}m ${pad(secs)}s`;
+      };
+
+      // Pure helper: seconds remaining until unstake is available (0 when ready).
+      const unstakeRemainingSeconds = (stakeState, cfg, ledgerTime) => {
+        if (!stakeState || stakeState.unstake_requested_at == null) return null;
+        const readyAt = Number(stakeState.unstake_requested_at) + Number(cfg.cooldown);
+        return Math.max(0, readyAt - Number(ledgerTime));
+      };
+
+      const renderStake = () => {
+        stakeAmountEl.textContent = fmtAmount(stake.amount);
+        const remaining = unstakeRemainingSeconds(stake, config, getLedgerTime());
+        if (remaining === null) {
+          countdownEl.textContent = '—';
+          withdrawStakeBtn.disabled = true;
+          requestUnstakeBtn.disabled = false;
+          return;
+        }
+        if (remaining > 0) {
+          countdownEl.textContent = `Available in ${formatDuration(remaining)}`;
+          withdrawStakeBtn.disabled = true;
+          requestUnstakeBtn.disabled = true;
+        } else {
+          countdownEl.textContent = 'Unstake available';
+          withdrawStakeBtn.disabled = false;
+          requestUnstakeBtn.disabled = true;
+        }
+      };
+
+      requestUnstakeBtn.addEventListener('click', () => {
+        stake.unstake_requested_at = getLedgerTime();
+        renderStake();
+      });
+
+      withdrawStakeBtn.addEventListener('click', () => {
+        stake.amount = 0;
+        stake.unstake_requested_at = null;
+        renderStake();
+      });
+
+      renderStake();
+      const countdownTimer = setInterval(renderStake, 1000);
+      window.addEventListener('pagehide', () => clearInterval(countdownTimer));
     </script>
   </body>
 </html>

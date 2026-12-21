@@ -30,6 +30,10 @@ const PERSISTENT_TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 const PERSISTENT_TTL_EXTEND_TO: u32 = 90 * DAY_IN_LEDGERS;
 
 /// Errors raised by the NdiToken contract.
+///
+/// Codes follow the shared scheme documented in `docs/ERROR_CATALOGUE.md`:
+/// every contract's error codes live in the range `1..=99` and must be unique
+/// within the contract.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -333,6 +337,11 @@ impl NdiToken {
         extend_instance(e);
     }
 
+    /// Returns the crate version this contract was built from.
+    pub fn version(e: &Env) -> String {
+        String::from_str(e, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Returns the maximum supply (`MAX_SUPPLY`).
     pub fn max_supply(_e: &Env) -> i128 {
         MAX_SUPPLY
@@ -448,5 +457,36 @@ impl Upgradeable for NdiToken {
         }
         .publish(e);
         extend_instance(e);
+    }
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::TokenError;
+
+    /// Every `TokenError` variant, kept in sync with the enum above.
+    const ALL_ERRORS: &[TokenError] = &[
+        TokenError::InvalidAmount,
+        TokenError::LengthMismatch,
+        TokenError::EmptyBatch,
+        TokenError::CannotRecoverSelf,
+        TokenError::ExceedsMaxSupply,
+        TokenError::MathOverflow,
+    ];
+
+    #[test]
+    fn error_codes_are_unique_and_in_range() {
+        let mut seen = std::collections::BTreeSet::new();
+        for err in ALL_ERRORS {
+            let code = *err as u32;
+            assert!(
+                (1..=99).contains(&code),
+                "error code {code} for {err:?} is outside the documented 1..=99 range"
+            );
+            assert!(
+                seen.insert(code),
+                "duplicate error code {code} for {err:?}"
+            );
+        }
     }
 }

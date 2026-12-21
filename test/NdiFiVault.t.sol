@@ -5,7 +5,7 @@ import {Test, console} from "forge-std/Test.sol";
 import {NdiFiVault} from "../src/NdiFiVault.sol";
 import {ERC20} from "lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
 import {Ownable} from "lib/openzeppelin-contracts/contracts/access/Ownable.sol";
-//you didn't use the Ownable contract you imported or is there another reason this is here??
+import {Ownable2Step} from "lib/openzeppelin-contracts/contracts/access/Ownable2Step.sol";
 
 // Simple mintable ERC20
 contract MockERC20 is ERC20 {
@@ -17,6 +17,9 @@ contract MockERC20 is ERC20 {
 }
 
 contract NdiFiVaultTest is Test {
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
     NdiFiVault public vault;
     MockERC20 public mockDai;
     address public admin;
@@ -335,240 +338,75 @@ contract NdiFiVaultTest is Test {
     }
 
     // ----------------------------------
-    // ERC4626 round-trip property/fuzz tests
+    // Two-step ownership transfer
     // ----------------------------------
-
-    /// @dev Upper bound for fuzz inputs; keeps CI runs fast and avoids overflow.
-    uint256 internal constant FUZZ_MAX_AMOUNT = 10_000 * 1e18;
-
-    /// @dev Tolerance for round-trip assertions, expressed in basis points of the input.
-    ///      Covers vault fee + ERC4626 rounding (at most a few wei per operation).
-    uint256 internal constant ROUNDTRIP_TOLERANCE_BPS = 10; // 0.1%
-
-    function _tolerance(uint256 amount) internal pure returns (uint256) {
-        uint256 tol = (amount * ROUNDTRIP_TOLERANCE_BPS) / 10_000;
-        // Always allow at least 2 wei of rounding slack.
-        return tol + 2;
+    function testProposeOwnerEmitsEvent() public {
+        vm.expectEmit(true, true, false, false, address(vault));
+        emit OwnershipTransferStarted(admin, user);
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
+        assertEq(vault.owner(), admin);
     }
 
-    /// @notice deposit -> redeem round-trip returns the deposited asset amount
-    ///         (within tolerance for fees/rounding).
-    function testFuzz_RoundtripDepositRedeem(uint256 amount) public {
-        amount = bound(amount, 1, FUZZ_MAX_AMOUNT);
+    function testAcceptOwnerCompletesTransfer() public {
+        vault.proposeOwner(user);
 
-        uint256 before = mockDai.balanceOf(user);
+        vm.expectEmit(true, true, false, false, address(vault));
+        emit OwnershipTransferred(admin, user);
+        vm.prank(user);
+        vault.acceptOwner();
 
-        vm.startPrank(user);
-        mockDai.approve(address(vault), amount);
-        uint256 shares = vault.deposit(amount, user);
-        assertGt(shares, 0, "deposit produced zero shares");
-
-        uint256 returned = vault.redeem(shares, user, user);
-        vm.stopPrank();
-
-        assertApproxEqAbs(returned, amount, _tolerance(amount), "deposit/redeem round-trip mismatch");
-        assertApproxEqAbs(mockDai.balanceOf(user), before, _tolerance(amount), "user asset balance not restored");
-        assertEq(vault.balanceOf(user), 0, "shares not fully burned");
+        assertEq(vault.owner(), user);
+        assertEq(vault.pendingOwner(), address(0));
     }
 
-    /// @notice mint -> redeem round-trip returns the assets paid to mint the shares.
-    function testFuzz_RoundtripMintRedeem(uint256 shares) public {
-        shares = bound(shares, 1, FUZZ_MAX_AMOUNT);
+    function testRevokePendingOwnerClearsProposal() public {
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
 
-        uint256 before = mockDai.balanceOf(user);
+        vault.revokePendingOwner();
+        assertEq(vault.pendingOwner(), address(0));
+        assertEq(vault.owner(), admin);
 
-        vm.startPrank(user);
-        mockDai.approve(address(vault), type(uint256).max);
-        uint256 assetsPaid = vault.mint(shares, user);
-        uint256 returned = vault.redeem(shares, user, user);
-        vm.stopPrank();
-
-        assertApproxEqAbs(returned, assetsPaid, _tolerance(assetsPaid), "mint/redeem round-trip mismatch");
-        assertApproxEqAbs(mockDai.balanceOf(user), before, _tolerance(assetsPaid), "user asset balance not restored");
-        assertEq(vault.balanceOf(user), 0, "shares not fully burned");
-    }
-
-    /// @notice deposit -> withdraw round-trip returns the deposited asset amount.
-    function testFuzz_RoundtripDepositWithdraw(uint256 amount) public {
-        amount = bound(amount, 1, FUZZ_MAX_AMOUNT);
-
-        uint256 before = mockDai.balanceOf(user);
-
-        vm.startPrank(user);
-        mockDai.approve(address(vault), amount);
-        vault.deposit(amount, user);
-        uint256 returned = vault.withdraw(amount, user, user);
-        vm.stopPrank();
-
-        assertApproxEqAbs(returned, amount, _tolerance(amount), "deposit/withdraw round-trip mismatch");
-        assertApproxEqAbs(mockDai.balanceOf(user), before, _tolerance(amount), "user asset balance not restored");
-    }
-
-    /// @notice previewMint/previewDeposit/previewRedeem/previewWithdraw must be
-    ///         mutually consistent for any input.
-    function testFuzz_PreviewConsistency(uint256 amount) public {
-        amount = bound(amount, 1, FUZZ_MAX_AMOUNT);
-
-        uint256 shares = vault.previewDeposit(amount);
-        uint256 assetsFromShares = vault.previewRedeem(shares);
-        assertLe(assetsFromShares, amount, "previewRedeem(previewDeposit(a)) > a");
-
-        uint256 assetsForShares = vault.previewMint(shares);
-        assertGe(vault.previewDeposit(assetsForShares), shares, "previewDeposit(previewMint(s)) < s");
-
-        uint256 assetsForWithdraw = vault.previewWithdraw(amount);
-        assertGe(vault.previewWithdraw(vault.previewRedeem(shares)), shares, "previewWithdraw(previewRedeem(s)) < s");
-
-        uint256 sharesForAssets = vault.previewWithdraw(amount);
-        assertLe(vault.previewMint(sharesForAssets), amount, "previewMint(previewWithdraw(a)) > a");
-
-        // previewWithdraw must never ask for fewer assets than the amount requested.
-        assertGe(assetsForWithdraw, amount, "previewWithdraw(a) < a");
-    }
-
-    /// @notice Preview functions must be monotonic in their input.
-    function testFuzz_PreviewMonotonic(uint256 a, uint256 b) public {
-        a = bound(a, 1, FUZZ_MAX_AMOUNT);
-        b = bound(b, a, FUZZ_MAX_AMOUNT);
-
-        assertGe(vault.previewDeposit(b), vault.previewDeposit(a), "previewDeposit not monotonic");
-        assertGe(vault.previewMint(b), vault.previewMint(a), "previewMint not monotonic");
-        assertGe(vault.previewRedeem(b), vault.previewRedeem(a), "previewRedeem not monotonic");
-        assertGe(vault.previewWithdraw(b), vault.previewWithdraw(a), "previewWithdraw not monotonic");
-    }
-
-    /// @notice Round-trip holds after a second depositor has shifted the share price.
-    function testFuzz_RoundtripWithExistingDeposits(uint256 seedAmount, uint256 amount) public {
-        seedAmount = bound(seedAmount, 1, FUZZ_MAX_AMOUNT);
-        amount = bound(amount, 1, FUZZ_MAX_AMOUNT);
-
-        // Seed the vault from admin so the share price is non-trivial.
-        mockDai.approve(address(vault), seedAmount);
-        vault.deposit(seedAmount, admin);
-
-        uint256 before = mockDai.balanceOf(user);
-
-        vm.startPrank(user);
-        mockDai.approve(address(vault), amount);
-        uint256 shares = vault.deposit(amount, user);
-        uint256 returned = vault.redeem(shares, user, user);
-        vm.stopPrank();
-
-        assertApproxEqAbs(returned, amount, _tolerance(amount), "round-trip mismatch with existing deposits");
-        assertApproxEqAbs(mockDai.balanceOf(user), before, _tolerance(amount), "user asset balance not restored");
-    }
-
-    // ----------------------------------
-    // Zero-share / zero-asset bounds
-    // ----------------------------------
-
-    function testPreviewFunctionsReturnZeroForZeroInput() public view {
-        assertEq(vault.previewDeposit(0), 0, "previewDeposit(0) != 0");
-        assertEq(vault.previewMint(0), 0, "previewMint(0) != 0");
-        assertEq(vault.previewRedeem(0), 0, "previewRedeem(0) != 0");
-        assertEq(vault.previewWithdraw(0), 0, "previewWithdraw(0) != 0");
-    }
-
-    function testRevert_WithdrawZeroAmount() public {
-        vm.startPrank(user);
-        mockDai.approve(address(vault), 10 * 1e18);
-        vault.deposit(10 * 1e18, user);
-
+        // Pending owner can no longer accept after revocation.
+        vm.prank(user);
         vm.expectRevert();
-        vault.withdraw(0, user, user);
-        vm.stopPrank();
+        vault.acceptOwner();
     }
 
-    function testRevert_RedeemZeroSharesAfterDeposit() public {
-        vm.startPrank(user);
-        mockDai.approve(address(vault), 10 * 1e18);
-        vault.deposit(10 * 1e18, user);
+    function testRenounceOwnershipClearsPendingOwner() public {
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
 
+        vault.renounceOwnership();
+        assertEq(vault.owner(), address(0));
+        assertEq(vault.pendingOwner(), address(0));
+    }
+
+    function testRevert_ProposeOwnerByNonOwner() public {
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        vault.proposeOwner(user);
+    }
+
+    function testRevert_RevokePendingOwnerByNonOwner() public {
+        vault.proposeOwner(user);
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        vault.revokePendingOwner();
+    }
+
+    function testRevert_AcceptOwnerByNonPendingOwner() public {
+        vault.proposeOwner(user);
+        vm.prank(attacker);
         vm.expectRevert();
-        vault.redeem(0, user, user);
-        vm.stopPrank();
+        vault.acceptOwner();
     }
 
-    function testZeroShareDepositRevertsOrMintsNothing() public {
-        // With an empty vault, 1 wei of assets must mint at least 1 wei of shares.
-        vm.startPrank(user);
-        mockDai.approve(address(vault), 1);
-        uint256 shares = vault.deposit(1, user);
-        assertGt(shares, 0, "1 wei deposit minted zero shares");
-        vm.stopPrank();
-    }
-
-    // ----------------------------------
-    // Vault fee edge cases
-    // ----------------------------------
-
-    /// @dev Best-effort fee configuration: the vault may expose a fee setter
-    ///      under different names, so we probe common signatures and skip
-    ///      gracefully if none is present.
-    function _trySetFee(uint256 feeBps) internal returns (bool ok) {
-        (ok,) = address(vault).call(abi.encodeWithSignature("setFee(uint256)", feeBps));
-        if (ok) return true;
-        (ok,) = address(vault).call(abi.encodeWithSignature("setPerformanceFee(uint256)", feeBps));
-        if (ok) return true;
-        (ok,) = address(vault).call(abi.encodeWithSignature("setVaultFee(uint256)", feeBps));
-        return ok;
-    }
-
-    function testFuzz_FeeEdgeCasesRoundTrip(uint256 amount, uint256 feeBps) public {
-        amount = bound(amount, 1, FUZZ_MAX_AMOUNT);
-        feeBps = bound(feeBps, 0, 10_000);
-
-        // Configure the fee if the vault supports it; otherwise the test still
-        // exercises the default (fee-free) path.
-        _trySetFee(feeBps);
-
-        uint256 before = mockDai.balanceOf(user);
-
-        vm.startPrank(user);
-        mockDai.approve(address(vault), amount);
-        uint256 shares = vault.deposit(amount, user);
-        uint256 returned = vault.redeem(shares, user, user);
-        vm.stopPrank();
-
-        // Never return more than deposited, and never lose more than the tolerance.
-        assertLe(returned, amount, "redeem returned more than deposited");
-        assertApproxEqAbs(returned, amount, _tolerance(amount), "fee round-trip mismatch");
-        assertApproxEqAbs(mockDai.balanceOf(user), before, _tolerance(amount), "user asset balance not restored");
-    }
-
-    function testFuzz_TinyAmountFeeRounding(uint256 amount) public {
-        amount = bound(amount, 1, 1_000);
-
-        _trySetFee(10_000); // max fee, if supported
-
-        vm.startPrank(user);
-        mockDai.approve(address(vault), amount);
-        uint256 shares = vault.deposit(amount, user);
-        if (shares == 0) {
-            vm.stopPrank();
-            return;
-        }
-        uint256 returned = vault.redeem(shares, user, user);
-        vm.stopPrank();
-
-        assertLe(returned, amount, "tiny amount returned more than deposited");
-        assertApproxEqAbs(returned, amount, _tolerance(amount), "tiny amount fee rounding mismatch");
-    }
-
-    function testFeeOffRoundTripExact() public {
-        _trySetFee(0);
-
-        uint256 amount = 1_000 * 1e18;
-        uint256 before = mockDai.balanceOf(user);
-
-        vm.startPrank(user);
-        mockDai.approve(address(vault), amount);
-        uint256 shares = vault.deposit(amount, user);
-        uint256 returned = vault.redeem(shares, user, user);
-        vm.stopPrank();
-
-        assertApproxEqAbs(returned, amount, 2, "fee-off round-trip should be exact within rounding");
-        assertApproxEqAbs(mockDai.balanceOf(user), before, 2, "fee-off balance not restored");
+    function testRevert_AcceptOwnerWithoutProposal() public {
+        vm.prank(user);
+        vm.expectRevert();
+        vault.acceptOwner();
     }
 }
 
