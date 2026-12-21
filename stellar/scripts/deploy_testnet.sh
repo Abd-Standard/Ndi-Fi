@@ -37,6 +37,33 @@
 #
 # The script never prints or writes secret keys. Keys live in the Stellar CLI
 # config directory (~/.config/stellar by default), which is outside this repo.
+#
+# Idempotency: if deployments/testnet.json already exists, any contract whose
+# ID is recorded there is reused instead of redeployed. Only missing contracts
+# are deployed, and the file is rewritten with the merged result.
+#
+# JSON schema of deployments/testnet.json (public data only):
+#   {
+#     "network": "testnet",                 # string, Stellar network name
+#     "deployed_at": "2024-01-01T00:00:00Z",# string, UTC ISO-8601 timestamp of last write
+#     "git_sha": "<40-char sha or unknown>",# string, `git rev-parse HEAD` at deploy time
+#     "deployer": "G...",                   # string, deployer public key
+#     "contracts": {                        # object, contract IDs (C...)
+#       "ndi_token": "C...",
+#       "ndi_lending": "C...",
+#       "ndi_staking": "C..."
+#     },
+#     "assets": {                           # object, asset/contract IDs used
+#       "lending_asset": "C... or <CODE>:<ISSUER>",
+#       "lp_token": "C... or <CODE>:<ISSUER>"
+#     },
+#     "wasm_hashes": {                      # object, sha256 hex of each built .wasm
+#       "ndi_token": "<64 hex chars>",
+#       "ndi_lending": "<64 hex chars>",
+#       "ndi_staking": "<64 hex chars>"
+#     }
+#   }
+=======
 
 set -euo pipefail
 
@@ -170,6 +197,62 @@ for wasm in ndi_token ndi_lending ndi_staking; do
   [[ -f "${WASM_DIR}/${wasm}.wasm" ]] || { echo "error: missing ${wasm}.wasm" >&2; exit 1; }
 done
 
+# Compute sha256 of each built WASM (portable across Linux/macOS).
+wasm_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${file}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${file}" | awk '{print $1}'
+  else
+    die "neither sha256sum nor shasum is available to hash ${file}"
+  fi
+}
+WASM_HASH_TOKEN="$(wasm_sha256 "${WASM_DIR}/ndi_token.wasm")"
+WASM_HASH_LENDING="$(wasm_sha256 "${WASM_DIR}/ndi_lending.wasm")"
+WASM_HASH_STAKING="$(wasm_sha256 "${WASM_DIR}/ndi_staking.wasm")"
+
+# Current git SHA (best effort; falls back to "unknown" outside a git checkout).
+GIT_SHA="$(git -C "${STELLAR_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
+
+# Read a string field from the existing deployment JSON, if present.
+# Usage: read_existing_field <top-level key>
+read_existing_field() {
+  local key="$1"
+  [[ -f "${OUT_FILE}" ]] || return 0
+  sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "${OUT_FILE}" | head -n 1
+}
+
+# Read a contract ID from the existing deployment JSON's "contracts" object.
+# Usage: read_existing_contract <contract name>
+read_existing_contract() {
+  local name="$1"
+  [[ -f "${OUT_FILE}" ]] || return 0
+  # Restrict to the "contracts" block so keys in other objects cannot match.
+  awk -v name="${name}" '
+    /"contracts"[[:space:]]*:[[:space:]]*\{/ { in_contracts = 1; next }
+    in_contracts && /\}/ { in_contracts = 0 }
+    in_contracts {
+      pattern = "\"" name "\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+      if (match($0, pattern)) {
+        line = substr($0, RSTART, RLENGTH)
+        sub(/^[^:]*:[[:space:]]*"/, "", line)
+        sub(/"$/, "", line)
+        print line
+        exit
+      }
+    }
+  ' "${OUT_FILE}"
+}
+
+EXISTING_TOKEN="$(read_existing_contract ndi_token)"
+EXISTING_LENDING="$(read_existing_contract ndi_lending)"
+EXISTING_STAKING="$(read_existing_contract ndi_staking)"
+if [[ -n "${EXISTING_TOKEN}${EXISTING_LENDING}${EXISTING_STAKING}" ]]; then
+  log "Found existing deployment in ${OUT_FILE}; will skip already-deployed contracts"
+fi
+=======
+
 deploy() {
   local wasm="$1"
   shift
@@ -200,38 +283,76 @@ else
 fi
 log "LP token: ${LP_TOKEN}"
 
-# 5. Deploy contracts with constructor arguments.
-log "Deploying NdiToken"
-NDI_TOKEN="$(deploy ndi_token --owner "${DEPLOYER}")"
-log "NdiToken: ${NDI_TOKEN}"
+# 5. Deploy contracts with constructor arguments (skipping any already recorded).
+if [[ -n "${EXISTING_TOKEN}" ]]; then
+  NDI_TOKEN="${EXISTING_TOKEN}"
+  log "NdiToken already deployed, skipping: ${NDI_TOKEN}"
+else
+  log "Deploying NdiToken"
+  NDI_TOKEN="$(deploy ndi_token --owner "${DEPLOYER}")"
+  log "NdiToken: ${NDI_TOKEN}"
+fi
 
-log "Deploying NdiLending"
-NDI_LENDING="$(deploy ndi_lending \
-  --owner "${DEPLOYER}" \
-  --asset "${LENDING_ASSET}" \
-  --name "Ndi Lending Share" \
-  --symbol "nLEND" \
-  --deposit_cap "${DEPOSIT_CAP}" \
-  --interest_rate "${INTEREST_RATE}")"
-log "NdiLending: ${NDI_LENDING}"
+if [[ -n "${EXISTING_LENDING}" ]]; then
+  NDI_LENDING="${EXISTING_LENDING}"
+  log "NdiLending already deployed, skipping: ${NDI_LENDING}"
+else
+  log "Deploying NdiLending"
+  NDI_LENDING="$(deploy ndi_lending \
+    --owner "${DEPLOYER}" \
+    --asset "${LENDING_ASSET}" \
+    --name "Ndi Lending Share" \
+    --symbol "nLEND" \
+    --deposit_cap "${DEPOSIT_CAP}" \
+    --interest_rate "${INTEREST_RATE}")"
+  log "NdiLending: ${NDI_LENDING}"
+fi
 
-log "Deploying NdiStaking"
-NDI_STAKING="$(deploy ndi_staking \
-  --owner "${DEPLOYER}" \
-  --stake_token "${LP_TOKEN}" \
-  --reward_token "${NDI_TOKEN}" \
-  --reward_rate "${REWARD_RATE}" \
-  --min_stake "${MIN_STAKE}" \
-  --max_stake "${MAX_STAKE}" \
-  --cooldown "${COOLDOWN_SECONDS}")"
-log "NdiStaking: ${NDI_STAKING}"
+if [[ -n "${EXISTING_STAKING}" ]]; then
+  NDI_STAKING="${EXISTING_STAKING}"
+  log "NdiStaking already deployed, skipping: ${NDI_STAKING}"
+else
+  log "Deploying NdiStaking"
+  NDI_STAKING="$(deploy ndi_staking \
+    --owner "${DEPLOYER}" \
+    --stake_token "${LP_TOKEN}" \
+    --reward_token "${NDI_TOKEN}" \
+    --reward_rate "${REWARD_RATE}" \
+    --min_stake "${MIN_STAKE}" \
+    --max_stake "${MAX_STAKE}" \
+    --cooldown "${COOLDOWN_SECONDS}")"
+  log "NdiStaking: ${NDI_STAKING}"
+fi
+
+# 5b. Query and log the deployed contract version() view.
+contract_version() {
+  local contract_id="$1"
+  stellar contract invoke \
+    --id "${contract_id}" \
+    --source-account "${IDENTITY}" \
+    --network "${NETWORK}" \
+    -- version 2>/dev/null | tr -d '"'
+}
+
+for pair in "NdiToken:${NDI_TOKEN}" "NdiLending:${NDI_LENDING}" "NdiStaking:${NDI_STAKING}"; do
+  name="${pair%%:*}"
+  id="${pair#*:}"
+  ver="$(contract_version "${id}" || true)"
+  if [[ -n "${ver}" ]]; then
+    log "${name} version: ${ver} (${id})"
+  else
+    log "${name} version: unavailable (${id})"
+  fi
+done
 
 # 6. Record the deployment (public data only).
 mkdir -p "$(dirname "${OUT_FILE}")"
-cat >"${OUT_FILE}" <<EOF
+TMP_FILE="${OUT_FILE}.tmp.$$"
+cat >"${TMP_FILE}" <<EOF
 {
   "network": "${NETWORK}",
   "deployed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "git_sha": "${GIT_SHA}",
   "deployer": "${DEPLOYER}",
   "contracts": {
     "ndi_token": "${NDI_TOKEN}",
@@ -241,9 +362,15 @@ cat >"${OUT_FILE}" <<EOF
   "assets": {
     "lending_asset": "${LENDING_ASSET}",
     "lp_token": "${LP_TOKEN}"
+  },
+  "wasm_hashes": {
+    "ndi_token": "${WASM_HASH_TOKEN}",
+    "ndi_lending": "${WASM_HASH_LENDING}",
+    "ndi_staking": "${WASM_HASH_STAKING}"
   }
 }
 EOF
+mv "${TMP_FILE}" "${OUT_FILE}"
 log "Wrote ${OUT_FILE}"
 log "Next: fund the staking reward pool, e.g."
 log "  stellar contract invoke --id ${NDI_STAKING} --source-account ${IDENTITY} --network ${NETWORK} -- fund_rewards --from ${DEPLOYER} --amount <stroops>"

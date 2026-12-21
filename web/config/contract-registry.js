@@ -165,6 +165,172 @@ export const CONTRACT_ABIS = Object.freeze({
 export const CONTRACT_NAMES = Object.freeze(Object.keys(CONTRACT_ABIS));
 
 /**
+ * Schema for `stellar/deployments/testnet.json`, written by
+ * `stellar/deploy_testnet.sh`:
+ *
+ * {
+ *   "network": "testnet",                       // string, required
+ *   "gitSha": "<40-char hex commit sha>",       // string, required
+ *   "deployedAt": "2024-01-01T00:00:00.000Z",   // ISO-8601 string, required
+ *   "contracts": {                              // object, required
+ *     "<ContractName>": {                       // e.g. "NdiFiVault"
+ *       "contractId": "C...",                   // Soroban contract ID, required
+ *       "wasmHash": "<64-char hex>",            // required
+ *       "wasmPath": "target/...",               // optional
+ *       "deployedAt": "2024-01-01T00:00:00Z"    // optional ISO-8601
+ *     }
+ *   }
+ * }
+ */
+export const STELLAR_DEPLOYMENT_PATH = 'stellar/deployments/testnet.json';
+
+const STELLAR_CONTRACT_ID_PATTERN = /^C[A-Z2-7]{55}$/;
+const HEX_SHA_PATTERN = /^[0-9a-f]{40}$/i;
+const HEX_WASM_HASH_PATTERN = /^[0-9a-f]{64}$/i;
+
+function assertNonEmptyString(value, field) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new TypeError(`Invalid Stellar deployment: "${field}" must be a non-empty string.`);
+  }
+  return value;
+}
+
+function assertIsoTimestamp(value, field) {
+  assertNonEmptyString(value, field);
+  if (Number.isNaN(Date.parse(value))) {
+    throw new TypeError(`Invalid Stellar deployment: "${field}" must be an ISO-8601 timestamp.`);
+  }
+  return value;
+}
+
+/**
+ * Validate a parsed `stellar/deployments/testnet.json` document and return a
+ * frozen, normalized copy. Throws a descriptive error for missing or malformed
+ * fields.
+ */
+export function parseStellarDeployment(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError('Invalid Stellar deployment: expected a JSON object.');
+  }
+
+  const network = assertNonEmptyString(raw.network, 'network');
+  const gitSha = assertNonEmptyString(raw.gitSha, 'gitSha');
+  if (!HEX_SHA_PATTERN.test(gitSha)) {
+    throw new TypeError(
+      `Invalid Stellar deployment: "gitSha" must be a 40-character hex commit SHA, got "${gitSha}".`,
+    );
+  }
+  const deployedAt = assertIsoTimestamp(raw.deployedAt, 'deployedAt');
+
+  if (!raw.contracts || typeof raw.contracts !== 'object' || Array.isArray(raw.contracts)) {
+    throw new TypeError('Invalid Stellar deployment: "contracts" must be an object.');
+  }
+
+  const contractNames = Object.keys(raw.contracts);
+  if (contractNames.length === 0) {
+    throw new TypeError('Invalid Stellar deployment: "contracts" must not be empty.');
+  }
+
+  const contracts = {};
+  for (const name of contractNames) {
+    const entry = raw.contracts[name];
+    const prefix = `contracts.${name}`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new TypeError(`Invalid Stellar deployment: "${prefix}" must be an object.`);
+    }
+    const contractId = assertNonEmptyString(entry.contractId, `${prefix}.contractId`);
+    if (!STELLAR_CONTRACT_ID_PATTERN.test(contractId)) {
+      throw new TypeError(
+        `Invalid Stellar deployment: "${prefix}.contractId" must be a Soroban contract ID (C...), got "${contractId}".`,
+      );
+    }
+    const wasmHash = assertNonEmptyString(entry.wasmHash, `${prefix}.wasmHash`);
+    if (!HEX_WASM_HASH_PATTERN.test(wasmHash)) {
+      throw new TypeError(
+        `Invalid Stellar deployment: "${prefix}.wasmHash" must be a 64-character hex string, got "${wasmHash}".`,
+      );
+    }
+    const normalized = { contractId, wasmHash };
+    if (entry.wasmPath !== undefined) {
+      normalized.wasmPath = assertNonEmptyString(entry.wasmPath, `${prefix}.wasmPath`);
+    }
+    if (entry.deployedAt !== undefined) {
+      normalized.deployedAt = assertIsoTimestamp(entry.deployedAt, `${prefix}.deployedAt`);
+    }
+    contracts[name] = Object.freeze(normalized);
+  }
+
+  return Object.freeze({
+    network,
+    gitSha,
+    deployedAt,
+    contracts: Object.freeze(contracts),
+  });
+}
+
+/**
+ * Load and validate the Stellar testnet deployment manifest.
+ *
+ * @param {object} [options]
+ * @param {string} [options.url] Base URL or full path to the manifest.
+ * @param {typeof fetch} [options.fetchImpl] Injected fetch implementation.
+ * @param {() => Promise<unknown>} [options.load] Injected loader returning the
+ *   parsed JSON document (useful for tests or bundlers).
+ * @returns {Promise<ReturnType<typeof parseStellarDeployment>>}
+ */
+export async function loadStellarDeployment(options = {}) {
+  const { url = STELLAR_DEPLOYMENT_PATH, fetchImpl, load } = options;
+
+  let raw;
+  if (typeof load === 'function') {
+    raw = await load();
+  } else {
+    const doFetch = fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
+    if (!doFetch) {
+      throw new Error('No fetch implementation available to load the Stellar deployment manifest.');
+    }
+    const response = await doFetch(url);
+    if (!response || !response.ok) {
+      const status = response ? `${response.status} ${response.statusText ?? ''}`.trim() : 'no response';
+      throw new Error(`Failed to load Stellar deployment manifest from "${url}" (${status}).`);
+    }
+    raw = await response.json();
+  }
+
+  return parseStellarDeployment(raw);
+}
+
+/**
+ * Build a lookup over a validated Stellar deployment manifest, mirroring the
+ * shape of the EVM registry helpers.
+ */
+export function createStellarContractRegistry(deployment) {
+  const manifest = parseStellarDeployment(deployment);
+  const names = Object.freeze(Object.keys(manifest.contracts));
+
+  function getContractEntry(contractName) {
+    const entry = manifest.contracts[contractName];
+    if (!entry) {
+      throw new Error(
+        `Unknown Stellar contract "${contractName}". Known contracts: ${names.join(', ')}.`,
+      );
+    }
+    return entry;
+  }
+
+  return Object.freeze({
+    network: manifest.network,
+    gitSha: manifest.gitSha,
+    deployedAt: manifest.deployedAt,
+    contractNames: names,
+    getContractEntry,
+    getContractId: (contractName) => getContractEntry(contractName).contractId,
+    getWasmHash: (contractName) => getContractEntry(contractName).wasmHash,
+    getContracts: () => manifest.contracts,
+  });
+}
+
+/**
  * Create lookups for the configured networks and their deployed contracts.
  * The wallet's connected chain is authoritative; there is no silent fallback.
  */

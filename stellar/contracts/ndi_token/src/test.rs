@@ -49,6 +49,15 @@ fn sign_as(s: &Setup, signer: &Address, fn_name: &str, args: soroban_sdk::Vec<so
 }
 
 #[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.token.version(),
+        String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn constructor_sets_metadata_owner_and_initial_supply() {
     let s = setup();
     assert_eq!(s.token.name(), String::from_str(&s.e, "Ndi-Point"));
@@ -370,4 +379,465 @@ fn storage_footprint_report() {
         instance + persistent + temporary
     );
     assert!(persistent > 0);
+}
+
+/// Budget/cost snapshot tests (#385).
+///
+/// Records `env.cost_estimate().cpu_insns()` and `env.cost_estimate().mem_bytes()`
+/// for every public entry point into `cost-snapshot.json` (next to this crate's
+/// `Cargo.toml`) and fails when any metric regresses by more than 10% versus the
+/// committed snapshot. Set `UPDATE_COST_SNAPSHOTS=1` to rewrite the snapshot.
+mod cost_snapshot {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::format;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::string::String as StdString;
+
+    /// Maximum tolerated regression (in percent) versus the committed snapshot.
+    const MAX_REGRESSION_PERCENT: u128 = 10;
+
+    const SNAPSHOT_PATH: &str = "cost-snapshot.json";
+
+    #[derive(Clone, Copy, Debug)]
+    struct Cost {
+        cpu_insns: u64,
+        mem_bytes: u64,
+    }
+
+    fn snapshot_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT_PATH)
+    }
+
+    /// Runs `f` and returns the CPU/memory cost it consumed.
+    fn measure<F: FnOnce()>(f: F) -> Cost {
+        let e = Env::default();
+        e.mock_all_auths();
+        f();
+        let cost = e.cost_estimate();
+        Cost {
+            cpu_insns: cost.cpu_insns(),
+            mem_bytes: cost.mem_bytes(),
+        }
+    }
+
+    fn fresh_setup(e: &Env) -> (Address, Address, NdiTokenClient<'_>) {
+        let owner = Address::generate(e);
+        let id = e.register(NdiToken, (owner.clone(),));
+        let token = NdiTokenClient::new(e, &id);
+        (owner, id, token)
+    }
+
+    /// Collects the cost of every public entry point of `NdiToken`.
+    fn collect_costs() -> BTreeMap<&'static str, Cost> {
+        let mut costs = BTreeMap::new();
+
+        // --- metadata getters ---
+        costs.insert(
+            "name",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.name();
+            }),
+        );
+        costs.insert(
+            "symbol",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.symbol();
+            }),
+        );
+        costs.insert(
+            "decimals",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.decimals();
+            }),
+        );
+        costs.insert(
+            "total_supply",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.total_supply();
+            }),
+        );
+        costs.insert(
+            "balance",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.balance(&owner);
+            }),
+        );
+        costs.insert(
+            "allowance",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let spender = Address::generate(&e);
+                token.allowance(&owner, &spender);
+            }),
+        );
+        costs.insert(
+            "get_owner",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.get_owner();
+            }),
+        );
+        costs.insert(
+            "get_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.get_admin();
+            }),
+        );
+        costs.insert(
+            "cap",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.cap();
+            }),
+        );
+        costs.insert(
+            "max_supply",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.max_supply();
+            }),
+        );
+        costs.insert(
+            "remaining_supply",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.remaining_supply();
+            }),
+        );
+        costs.insert(
+            "paused",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.paused();
+            }),
+        );
+        costs.insert(
+            "last_reward_at",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.last_reward_at(&owner);
+            }),
+        );
+
+        // --- token operations ---
+        costs.insert(
+            "transfer",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let to = Address::generate(&e);
+                token.transfer(&owner, &to, &(10 * UNIT));
+            }),
+        );
+        costs.insert(
+            "approve",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let spender = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.approve(&owner, &spender, &(10 * UNIT), &(ledger + 100));
+            }),
+        );
+        costs.insert(
+            "transfer_from",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let spender = Address::generate(&e);
+                let to = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.approve(&owner, &spender, &(10 * UNIT), &(ledger + 100));
+                token.transfer_from(&spender, &owner, &to, &(10 * UNIT));
+            }),
+        );
+        costs.insert(
+            "mint",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let to = Address::generate(&e);
+                token.mint(&to, &(10 * UNIT));
+            }),
+        );
+        costs.insert(
+            "burn",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.burn(&owner, &(10 * UNIT));
+            }),
+        );
+
+        // --- rewards ---
+        costs.insert(
+            "distribute_reward",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let to = Address::generate(&e);
+                token.distribute_reward(&to, &(5 * UNIT), &String::from_str(&e, "cost"));
+            }),
+        );
+        costs.insert(
+            "distribute_rewards",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let a = Address::generate(&e);
+                let b = Address::generate(&e);
+                token.distribute_rewards(
+                    &vec![&e, a, b],
+                    &vec![&e, 3 * UNIT, 7 * UNIT],
+                    &String::from_str(&e, "cost"),
+                );
+            }),
+        );
+
+        // --- pause ---
+        costs.insert(
+            "pause",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.pause(&owner);
+            }),
+        );
+        costs.insert(
+            "unpause",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.pause(&owner);
+                token.unpause(&owner);
+            }),
+        );
+
+        // --- recovery ---
+        costs.insert(
+            "recover_tokens",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, id, token) = fresh_setup(&e);
+                let sac_admin = Address::generate(&e);
+                let foreign = e.register_stellar_asset_contract_v2(sac_admin);
+                StellarAssetClient::new(&e, &foreign.address()).mint(&id, &500);
+                let to = Address::generate(&e);
+                token.recover_tokens(&foreign.address(), &to, &500);
+            }),
+        );
+
+        // --- ownership / admin ---
+        costs.insert(
+            "transfer_ownership",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_owner = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.transfer_ownership(&new_owner, &(ledger + 100));
+            }),
+        );
+        costs.insert(
+            "accept_ownership",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_owner = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.transfer_ownership(&new_owner, &(ledger + 100));
+                token.accept_ownership();
+            }),
+        );
+        costs.insert(
+            "propose_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_admin = Address::generate(&e);
+                token.propose_admin(&new_admin);
+            }),
+        );
+        costs.insert(
+            "accept_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_admin = Address::generate(&e);
+                token.propose_admin(&new_admin);
+                token.accept_admin();
+            }),
+        );
+        costs.insert(
+            "set_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_admin = Address::generate(&e);
+                token.set_admin(&new_admin);
+            }),
+        );
+        costs.insert(
+            "upgrade",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let wasm_hash = soroban_sdk::BytesN::from_array(&e, &[7u8; 32]);
+                token.upgrade(&wasm_hash);
+            }),
+        );
+
+        costs
+    }
+
+    fn render_snapshot(costs: &BTreeMap<&'static str, Cost>) -> StdString {
+        let mut out = StdString::from("{\n");
+        let mut first = true;
+        for (name, cost) in costs {
+            if !first {
+                out.push_str(",\n");
+            }
+            first = false;
+            out.push_str(&format!(
+                "  \"{}\": {{ \"cpu_insns\": {}, \"mem_bytes\": {} }}",
+                name, cost.cpu_insns, cost.mem_bytes
+            ));
+        }
+        out.push_str("\n}\n");
+        out
+    }
+
+    /// Minimal parser for the flat snapshot format written by `render_snapshot`.
+    fn parse_snapshot(contents: &str) -> BTreeMap<StdString, Cost> {
+        let mut map = BTreeMap::new();
+        for line in contents.lines() {
+            let line = line.trim().trim_end_matches(',');
+            if !line.starts_with('"') {
+                continue;
+            }
+            let Some(entry) = line.strip_suffix('}') else {
+                continue;
+            };
+            let Some((name_part, rest)) = entry.split_once("\": {") else {
+                continue;
+            };
+            let name = name_part.trim_start_matches('"').to_string();
+            let mut cpu = None;
+            let mut mem = None;
+            for field in rest.split(',') {
+                let field = field.trim();
+                if let Some(v) = field.strip_prefix("\"cpu_insns\":") {
+                    cpu = v.trim().parse::<u64>().ok();
+                } else if let Some(v) = field.strip_prefix("\"mem_bytes\":") {
+                    mem = v.trim().parse::<u64>().ok();
+                }
+            }
+            if let (Some(cpu_insns), Some(mem_bytes)) = (cpu, mem) {
+                map.insert(name, Cost { cpu_insns, mem_bytes });
+            }
+        }
+        map
+    }
+
+    fn regressed(baseline: u64, current: u64) -> bool {
+        if baseline == 0 {
+            return current > 0;
+        }
+        let allowed = baseline as u128 + (baseline as u128 * MAX_REGRESSION_PERCENT) / 100;
+        current as u128 > allowed
+    }
+
+    #[test]
+    fn cost_snapshot() {
+        let current = collect_costs();
+        let path = snapshot_path();
+        let update = std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1");
+
+        if update || !path.exists() {
+            fs::write(&path, render_snapshot(&current))
+                .unwrap_or_else(|err| panic!("failed to write {}: {}", path.display(), err));
+            std::println!("cost snapshot written to {}", path.display());
+            return;
+        }
+
+        let contents = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {}", path.display(), err));
+        let baseline = parse_snapshot(&contents);
+
+        let mut failures = Vec::new();
+        for (name, cost) in &current {
+            let Some(base) = baseline.get(*name) else {
+                failures.push(format!("{}: missing from committed snapshot", name));
+                continue;
+            };
+            if regressed(base.cpu_insns, cost.cpu_insns) {
+                failures.push(format!(
+                    "{}: cpu_insns regressed {} -> {} (>{}%)",
+                    name, base.cpu_insns, cost.cpu_insns, MAX_REGRESSION_PERCENT
+                ));
+            }
+            if regressed(base.mem_bytes, cost.mem_bytes) {
+                failures.push(format!(
+                    "{}: mem_bytes regressed {} -> {} (>{}%)",
+                    name, base.mem_bytes, cost.mem_bytes, MAX_REGRESSION_PERCENT
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "cost snapshot regressions detected (run with UPDATE_COST_SNAPSHOTS=1 to refresh):\n{}",
+            failures.join("\n")
+        );
+    }
 }

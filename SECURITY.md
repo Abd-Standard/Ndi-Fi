@@ -66,4 +66,13 @@ We do not currently publish a PGP key. Use the GitHub private advisory form as t
 
 ---
 
+## Stellar Contract Threat Model
+
+A detailed threat model for the three Soroban contracts (`NdiToken`, `NdiLending`, `NdiStaking`)
+is maintained at [docs/stellar/THREAT_MODEL.md](docs/stellar/THREAT_MODEL.md). It covers owner key
+compromise, borrower default, reward pool drain, TTL expiry and upgrade risks, with likelihood,
+impact and mitigation for each.
+
+---
+
 *This policy is linked from the [README](README.md) and from the repository's Security tab.*

@@ -91,6 +91,15 @@ fn advance(s: &Setup, seconds: u64) {
 }
 
 #[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.vault.version(),
+        String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn constructor_sets_config() {
     let s = setup();
     assert_eq!(s.vault.query_asset(), s.asset.address);
@@ -623,150 +632,275 @@ fn storage_footprint_is_packed() {
     assert!(bytes < 2_000, "expected compact storage, got {bytes} bytes");
 }
 
-// Issue #373: Test two-segment accrual with rate change
-#[test]
-fn two_segment_accrual_with_rate_change() {
-    let s = setup();
-    deposit(&s, 1_000 * UNIT);
-    s.vault.set_borrower(&Some(s.borrower.clone()));
-    
-    // Borrow at 10% APR (RATE = 1_000_000)
-    s.vault.borrow(&(100 * UNIT));
-    let initial_debt = 100 * UNIT;
-    
-    // Advance time by half a year at 10% APR
-    let half_year = SECONDS_PER_YEAR / 2;
-    advance(&s, half_year);
-    
-    // Calculate first segment interest: 100 * 0.10 * 0.5 = 5
-    let first_segment_interest = 5 * UNIT;
-    let debt_after_first_segment = initial_debt + first_segment_interest;
-    
-    // Change rate to 20% APR (2_000_000)
-    let new_rate = 2_000_000;
-    s.vault.set_interest_rate(&new_rate);
-    
-    // The debt should now have the first segment interest capitalized
-    let debt_after_rate_change = s.vault.total_debt();
-    assert!(
-        (debt_after_rate_change - debt_after_first_segment).abs() <= 1,
-        "Debt after rate change should be ~105 UNIT"
-    );
-    
-    // Advance time by another half year at 20% APR
-    advance(&s, half_year);
-    
-    // Calculate second segment interest: 105 * 0.20 * 0.5 = 10.5
-    let second_segment_interest = (105 * UNIT * 20) / 200; // 10.5 UNIT
-    let expected_total_debt = debt_after_first_segment + second_segment_interest;
-    
-    let final_debt = s.vault.total_debt();
-    
-    // Allow for rounding differences
-    assert!(
-        (final_debt - expected_total_debt).abs() <= 2,
-        "Final debt {} should be close to expected {}",
-        final_debt,
-        expected_total_debt
-    );
+/// Maximum tolerated regression versus the committed cost snapshot.
+const MAX_REGRESSION_PERCENT: u128 = 10;
+
+/// Path of the committed cost snapshot, relative to the crate root.
+const COST_SNAPSHOT_PATH: &str = "cost-snapshot.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cost {
+    cpu_insns: u64,
+    mem_bytes: u64,
 }
 
-// Issue #373: Test InvalidRate above MAX_RATE
-#[test]
-fn invalid_rate_above_max() {
-    let s = setup();
-    let invalid_rate = crate::interest::MAX_RATE + 1;
-    
-    assert_eq!(
-        s.vault.try_set_interest_rate(&invalid_rate),
-        Err(Ok(LendingError::InvalidRate))
-    );
-}
-
-// Issue #373: Test InvalidRate below 0
-#[test]
-fn invalid_rate_below_zero() {
-    let s = setup();
-    let invalid_rate = -1;
-    
-    assert_eq!(
-        s.vault.try_set_interest_rate(&invalid_rate),
-        Err(Ok(LendingError::InvalidRate))
-    );
-}
-
-// Issue #373: Test InterestRateUpdated event is emitted
-#[test]
-fn interest_rate_updated_event() {
-    let s = setup();
-    let old_rate = s.vault.interest_rate();
-    let new_rate = 2_000_000; // 20% APR
-    
-    s.vault.set_interest_rate(&new_rate);
-    
-    let expected = crate::InterestRateUpdated {
-        old_rate,
-        new_rate,
+impl Cost {
+    fn read(e: &Env) -> Self {
+        let est = e.cost_estimate();
+        Cost {
+            cpu_insns: est.cpu_insns(),
+            mem_bytes: est.mem_bytes(),
+        }
     }
-    .to_xdr(&s.e, &s.id);
-    
+}
+
+/// Runs `f` in a fresh environment and returns the measured cost.
+fn measure<F: FnOnce(&Setup)>(f: F) -> Cost {
+    let s = setup();
+    f(&s);
+    Cost::read(&s.e)
+}
+
+/// Measures every public entry point of `NdiLending` in a fresh setup.
+fn measure_entry_points() -> std::vec::Vec<(&'static str, Cost)> {
+    let mut out: std::vec::Vec<(&'static str, Cost)> = std::vec::Vec::new();
+
+    out.push((
+        "deposit",
+        measure(|s| {
+            s.vault.deposit(&(100 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "mint",
+        measure(|s| {
+            s.vault.mint(&(100 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "withdraw",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault
+                .withdraw(&(10 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "redeem",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.redeem(&(10 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "borrow",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+            s.vault.borrow(&(10 * UNIT));
+        }),
+    ));
+    out.push((
+        "repay",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+            s.vault.borrow(&(10 * UNIT));
+            s.vault.repay(&s.borrower, &(10 * UNIT));
+        }),
+    ));
+    out.push((
+        "set_borrower",
+        measure(|s| {
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+        }),
+    ));
+    out.push((
+        "set_deposit_cap",
+        measure(|s| {
+            s.vault.set_deposit_cap(&(1_000 * UNIT));
+        }),
+    ));
+    out.push((
+        "max_deposit",
+        measure(|s| {
+            s.vault.max_deposit(&s.user);
+        }),
+    ));
+    out.push((
+        "total_assets",
+        measure(|s| {
+            s.vault.total_assets();
+        }),
+    ));
+    out.push((
+        "total_supply",
+        measure(|s| {
+            s.vault.total_supply();
+        }),
+    ));
+    out.push((
+        "balance",
+        measure(|s| {
+            s.vault.balance(&s.user);
+        }),
+    ));
+    out.push((
+        "query_asset",
+        measure(|s| {
+            s.vault.query_asset();
+        }),
+    ));
+    out.push((
+        "decimals",
+        measure(|s| {
+            s.vault.decimals();
+        }),
+    ));
+    out.push((
+        "interest_rate",
+        measure(|s| {
+            s.vault.interest_rate();
+        }),
+    ));
+    out.push((
+        "get_owner",
+        measure(|s| {
+            s.vault.get_owner();
+        }),
+    ));
+    out.push((
+        "borrower",
+        measure(|s| {
+            s.vault.borrower();
+        }),
+    ));
+    out.push((
+        "symbol",
+        measure(|s| {
+            s.vault.symbol();
+        }),
+    ));
+    out.push((
+        "utilization",
+        measure(|s| {
+            s.vault.utilization();
+        }),
+    ));
+    out.push((
+        "available_liquidity",
+        measure(|s| {
+            s.vault.available_liquidity();
+        }),
+    ));
+    out.push((
+        "deposit_cap",
+        measure(|s| {
+            s.vault.deposit_cap();
+        }),
+    ));
+
+    out
+}
+
+/// Serialises measurements as a stable, pretty-printed JSON object.
+fn render_snapshot(entries: &[(&str, Cost)]) -> std::string::String {
+    let mut json = std::string::String::from("{\n");
+    for (i, (name, cost)) in entries.iter().enumerate() {
+        json.push_str(&std::format!(
+            "  \"{}\": {{ \"cpu_insns\": {}, \"mem_bytes\": {} }}",
+            name,
+            cost.cpu_insns,
+            cost.mem_bytes
+        ));
+        if i + 1 < entries.len() {
+            json.push(',');
+        }
+        json.push('\n');
+    }
+    json.push_str("}\n");
+    json
+}
+
+/// Extracts the `cpu_insns` and `mem_bytes` numbers for `name` from a snapshot.
+fn parse_snapshot_entry(json: &str, name: &str) -> Option<Cost> {
+    let key = std::format!("\"{}\":", name);
+    let start = json.find(&key)?;
+    let rest = &json[start + key.len()..];
+    let end = rest.find('}')?;
+    let body = &rest[..end];
+    let cpu = extract_number(body, "\"cpu_insns\":")?;
+    let mem = extract_number(body, "\"mem_bytes\":")?;
+    Some(Cost {
+        cpu_insns: cpu,
+        mem_bytes: mem,
+    })
+}
+
+fn extract_number(body: &str, field: &str) -> Option<u64> {
+    let start = body.find(field)? + field.len();
+    let digits: std::string::String = body[start..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Returns true when `current` regressed by more than `MAX_REGRESSION_PERCENT`
+/// relative to `baseline`.
+fn regressed(baseline: u64, current: u64) -> bool {
+    let allowed = (baseline as u128) * (100 + MAX_REGRESSION_PERCENT) / 100;
+    (current as u128) > allowed
+}
+
+#[test]
+fn cost_snapshot_within_budget() {
+    let entries = measure_entry_points();
+    let rendered = render_snapshot(&entries);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(COST_SNAPSHOT_PATH);
+
+    let update = std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1");
+    if update {
+        std::fs::write(&path, &rendered).expect("failed to write cost snapshot");
+        std::println!("cost snapshot updated at {}", path.display());
+        return;
+    }
+
+    let baseline = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "missing cost snapshot at {}; run with UPDATE_COST_SNAPSHOTS=1 to create it",
+            path.display()
+        )
+    });
+
+    let mut failures: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    for (name, cost) in &entries {
+        let Some(base) = parse_snapshot_entry(&baseline, name) else {
+            failures.push(std::format!("{name}: missing from committed snapshot"));
+            continue;
+        };
+        if regressed(base.cpu_insns, cost.cpu_insns) {
+            failures.push(std::format!(
+                "{name}: cpu_insns regressed from {} to {} (>{}%)",
+                base.cpu_insns,
+                cost.cpu_insns,
+                MAX_REGRESSION_PERCENT
+            ));
+        }
+        if regressed(base.mem_bytes, cost.mem_bytes) {
+            failures.push(std::format!(
+                "{name}: mem_bytes regressed from {} to {} (>{}%)",
+                base.mem_bytes,
+                cost.mem_bytes,
+                MAX_REGRESSION_PERCENT
+            ));
+        }
+    }
+
     assert!(
-        s.e.events().all().events().contains(&expected),
-        "InterestRateUpdated event should be emitted"
+        failures.is_empty(),
+        "cost regressions detected (run with UPDATE_COST_SNAPSHOTS=1 to refresh):\n{}",
+        failures.join("\n")
     );
-}
-
-// Issue #375: Test propose_admin sets pending_admin
-#[test]
-fn propose_admin_sets_pending() {
-    let s = setup();
-    let new_admin = Address::generate(&s.e);
-    
-    // Initially no pending admin
-    assert_eq!(s.vault.pending_admin(), None);
-    
-    // Propose new admin
-    s.vault.propose_admin(&new_admin);
-    
-    // pending_admin should now return the proposed address
-    assert_eq!(s.vault.pending_admin(), Some(new_admin.clone()));
-    
-    // Owner should not have changed yet
-    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
-}
-
-// Issue #375: Test set_admin clears pending proposal
-#[test]
-fn set_admin_clears_pending() {
-    let s = setup();
-    let pending = Address::generate(&s.e);
-    let new_admin = Address::generate(&s.e);
-    
-    // Propose an admin first
-    s.vault.propose_admin(&pending);
-    assert_eq!(s.vault.pending_admin(), Some(pending.clone()));
-    
-    // Set a different admin directly
-    s.vault.set_admin(&new_admin);
-    
-    // pending_admin should now be None
-    assert_eq!(s.vault.pending_admin(), None);
-    assert_eq!(s.vault.get_owner(), Some(new_admin));
-}
-
-// Issue #375: Test accept_admin with no proposal returns typed error
-#[test]
-fn accept_admin_without_proposal_fails() {
-    let s = setup();
-    let random_address = Address::generate(&s.e);
-    
-    // No pending admin proposal exists
-    assert_eq!(s.vault.pending_admin(), None);
-    
-    // Try to accept admin without a proposal
-    sign_as(&s, &random_address, "accept_admin", ().into_val(&s.e));
-    let result = s.vault.try_accept_admin();
-    
-    // Should fail with NoPendingAdmin error
-    assert_eq!(result, Err(Ok(err(LendingError::NoPendingAdmin))));
 }

@@ -278,38 +278,121 @@ stellar contract invoke --id <NDI_STAKING> \
 
 ## Mainnet deployment checklist
 
-Do not run the deploy script against mainnet without completing every item on this checklist.
+Do not run the deploy script against mainnet without completing every item on this checklist. Each section lists the manual steps and the approvals required before moving to the next stage.
 
-### Before deploying
+### 1. Before deploying
 
 - [ ] All three contracts are tested with `cargo test` in the workspace.
 - [ ] An external security audit has been completed or is in progress; findings are addressed.
 - [ ] The deployer identity is backed by a hardware wallet (Ledger or similar). Never use a hot key for mainnet.
 - [ ] The initial owner address is a multi-signature account. The deployer should transfer ownership immediately after deployment (see [Admin transfer](#admin-transfer)).
-- [ ] `DEPOSIT_CAP`, `INTEREST_RATE`, `REWARD_RATE`, `COOLDOWN_SECONDS` have been reviewed by the team and reflect the intended launch parameters.
+- [ ] `DEPOSIT_CAP`, `INTEREST_RATE`, `REWARD_RATE`, `COOLDOWN_SECONDS` have been reviewed by the team and reflect the intended launch parameters (see [Initial parameter tables](#initial-parameter-tables)).
 - [ ] `LENDING_ASSET_ID` and `LP_TOKEN_ID` are confirmed mainnet contract addresses.
 - [ ] The reward pool top-up amount is calculated and held ready.
 - [ ] A monitoring setup (Horizon event subscription or similar) is in place for `Borrowed`, `Repaid`, `Staked`, and `Unstaked` events.
 
-### Deploying
+### 2. WASM digest verification
+
+The bytecode deployed to mainnet must match a reproducible build whose digests have been reviewed and approved. Do not deploy until this section is complete.
+
+- [ ] Check out the exact release commit/tag that will be deployed.
+- [ ] Confirm the `wasm-digest` CI workflow passed for that commit. The workflow runs the same `sha256sum -c` check described in [Recording and verifying WASM digests](#recording-and-verifying-wasm-digests) and publishes the resulting digests as its output. Open the workflow run for the release commit in the repository's **Actions → wasm-digest** tab and record the run URL and the digests it printed.
+- [ ] Rebuild locally from the same commit with the pinned toolchain and `--locked`:
+
+  ```bash
+  cd stellar
+  cargo build --locked --release --target wasm32v1-none --workspace
+  ```
+
+- [ ] Verify the local build against the committed digest file, `stellar/deployments/wasm-digests.txt`:
+
+  ```bash
+  (cd stellar/target/wasm32v1-none/release && \
+    sha256sum -c ../../../deployments/wasm-digests.txt)
+  ```
+
+  Every line must print `OK`. If any digest differs, stop: the build is not reproducible or the digest file is stale. Do not proceed until the discrepancy is explained and the digest file is updated in a reviewed change.
+- [ ] Confirm the digests in `stellar/deployments/wasm-digests.txt` match the digests reported by the `wasm-digest` workflow output for the release commit, and record the `stellar --version` used for the build alongside them.
+- [ ] After deployment, confirm the on-chain WASM hash for each contract matches the uploaded artifact (see [After deploying](#4-after-deploying)).
+
+### 3. Owner multisig approval
+
+Ownership of all three contracts must end up with a multi-signature account controlled by the team. The deployer key is only used to deploy and to hand over ownership.
+
+- [ ] The multisig account is created on mainnet with the agreed signer set and threshold (e.g. 2-of-3 or 3-of-5). Record the multisig public key and signer list in the deployment notes.
+- [ ] The multisig signers have reviewed and approved the initial parameter tables below and the WASM digests from section 2.
+- [ ] The deployer identity is funded only with the XLM needed for deployment and ownership transfer.
+- [ ] Immediately after deployment, each contract's ownership is transferred to the multisig (see [Admin transfer](#admin-transfer)). Each `transfer_ownership` call must be approved by the required signers.
+- [ ] Verify `owner` returns the multisig address on all three contracts:
+
+  ```bash
+  for id in <NDI_TOKEN> <NDI_LENDING> <NDI_STAKING>; do
+    stellar contract invoke --id "$id" \
+      --source-account ndi-mainnet-deployer --network mainnet \
+      -- owner
+  done
+  ```
+
+- [ ] Confirm the deployer key can no longer call owner-only functions (`mint`, `pause`, `upgrade`, `set_borrower`, `set_interest_rate`, `set_deposit_cap`, `emergency_withdraw`).
+
+### 4. Initial parameter tables
+
+Record the values actually used for the mainnet deployment. All amounts are in stroops (1 unit = 10,000,000 stroops) and all rates are scaled by 1e7 (100% APR = `10_000_000`).
+
+#### `ndi_token`
+
+| Parameter | Description | Mainnet value |
+|---|---|---|
+| `name` | Token name | `NdiPoint` |
+| `symbol` | Token symbol | `NDI` |
+| `decimals` | Decimal places | `7` |
+| `admin` / owner | Initial owner, then multisig | `<MULTISIG_ADDRESS>` |
+| `initial_supply` | Initial mint amount (stroops) | `<INITIAL_SUPPLY>` |
+
+#### `ndi_lending`
+
+| Parameter | Env var | Description | Mainnet value |
+|---|---|---|---|
+| `lending_asset` | `LENDING_ASSET_ID` | SEP-41 asset contract ID for the vault | `<MAINNET_ASSET_SAC>` |
+| `deposit_cap` | `DEPOSIT_CAP` | Maximum total deposits (stroops) | `<MAINNET_CAP>` |
+| `interest_rate` | `INTEREST_RATE` | Borrower APR, scaled by 1e7 | `<MAINNET_RATE>` |
+| `owner` | — | Initial owner, then multisig | `<MULTISIG_ADDRESS>` |
+
+#### `ndi_staking`
+
+| Parameter | Env var | Description | Mainnet value |
+|---|---|---|---|
+| `lp_token` | `LP_TOKEN_ID` | SEP-41 LP token contract ID to stake | `<MAINNET_LP_SAC>` |
+| `reward_rate` | `REWARD_RATE` | Staking APR, scaled by 1e7 | `<MAINNET_REWARD_RATE>` |
+| `min_stake` | `MIN_STAKE` | Minimum stake (stroops) | `<MAINNET_MIN_STAKE>` |
+| `max_stake` | `MAX_STAKE` | Maximum stake (stroops) | `<MAINNET_MAX_STAKE>` |
+| `cooldown_seconds` | `COOLDOWN_SECONDS` | Unstake cooldown (seconds) | `<MAINNET_COOLDOWN>` |
+| `owner` | — | Initial owner, then multisig | `<MULTISIG_ADDRESS>` |
+
+### 5. Deploying
 
 ```bash
+NETWORK=mainnet \
 STELLAR_IDENTITY=ndi-mainnet-deployer \
 LENDING_ASSET_ID=<MAINNET_ASSET_SAC> \
 LP_TOKEN_ID=<MAINNET_LP_SAC> \
 DEPOSIT_CAP=<MAINNET_CAP> \
 INTEREST_RATE=<MAINNET_RATE> \
 REWARD_RATE=<MAINNET_REWARD_RATE> \
+MIN_STAKE=<MAINNET_MIN_STAKE> \
+MAX_STAKE=<MAINNET_MAX_STAKE> \
+COOLDOWN_SECONDS=<MAINNET_COOLDOWN> \
 ./stellar/scripts/deploy_testnet.sh
 ```
 
 > Validate the mainnet configuration first with `--dry-run` (see [Dry-run / validate mode](#dry-run--validate-mode)) before executing the deployment. The script's `NETWORK` variable defaults to `testnet`; pass `NETWORK=mainnet` to target mainnet.
 
-### After deploying
+### 6. After deploying
 
 - [ ] Record all contract IDs from the output JSON.
 - [ ] Confirm the built WASM matches `stellar/deployments/wasm-digests.txt` (`sha256sum -c`) and commit the digest file with the deployment JSON.
-- [ ] Transfer ownership on all three contracts (see [Admin transfer](#admin-transfer)).
+- [ ] Confirm the on-chain WASM hash of each deployed contract matches the digest recorded for the release.
+- [ ] Transfer ownership on all three contracts to the multisig (see [Admin transfer](#admin-transfer)) and verify `owner` on each.
 - [ ] Fund the reward pool.
 - [ ] Verify at least one deposit, borrow, and stake via the app before announcing.
 - [ ] Publish the deployment JSON (without private keys) to the repository.

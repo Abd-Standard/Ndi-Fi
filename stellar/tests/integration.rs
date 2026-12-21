@@ -12,6 +12,51 @@ use soroban_sdk::{
     token::{StellarAssetClient, TokenClient},
     Address, Env, IntoVal, String, Symbol, Val, Vec,
 };
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+/// Minimal v2 fixture contracts used to exercise the upgrade path. Each one
+/// exposes the same storage layout as its v1 counterpart plus a `version`
+/// getter, so tests can prove state survives an upgrade.
+mod v2_fixtures {
+    use soroban_sdk::{contract, contractimpl, Address, Env, String};
+
+    #[contract]
+    pub struct NdiTokenV2;
+
+    #[contractimpl]
+    impl NdiTokenV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    #[contract]
+    pub struct NdiLendingV2;
+
+    #[contractimpl]
+    impl NdiLendingV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    #[contract]
+    pub struct NdiStakingV2;
+
+    #[contractimpl]
+    impl NdiStakingV2 {
+        pub fn version(_e: Env) -> u32 {
+            2
+        }
+    }
+
+    // Keep unused imports referenced so the fixture module compiles cleanly
+    // regardless of which contract impls are generated.
+    #[allow(dead_code)]
+    fn _type_anchors(_a: Address, _s: String) {}
+}
 
 const UNIT: i128 = 10_000_000;
 const COOLDOWN: u64 = 21 * 24 * 60 * 60;
@@ -358,4 +403,188 @@ fn lending_share_asset_parity_invariant_loop() {
 
     // Final sanity: the vault's accounting still balances.
     assert!(p.lending.total_assets() >= alice_shares + bob_shares);
+}
+
+/// Maximum tolerated relative regression against the committed cost snapshot.
+const MAX_REGRESSION_PCT: f64 = 10.0;
+
+/// Path of the committed cost snapshot, relative to this crate's manifest dir.
+fn cost_snapshot_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("cost-snapshot.json")
+}
+
+/// Minimal JSON reader for the flat `{ "name": { "cpu_instructions": N, "memory_bytes": M } }`
+/// snapshot format written by `write_cost_snapshot`. Avoids pulling in a serde dependency.
+fn parse_cost_snapshot(raw: &str) -> BTreeMap<String, (u64, u64)> {
+    let mut out = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut cpu: Option<u64> = None;
+    let mut mem: Option<u64> = None;
+
+    let flush = |out: &mut BTreeMap<String, (u64, u64)>,
+                 current: &mut Option<String>,
+                 cpu: &mut Option<u64>,
+                 mem: &mut Option<u64>| {
+        if let (Some(name), Some(c), Some(m)) = (current.take(), cpu.take(), mem.take()) {
+            out.insert(name, (c, m));
+        }
+    };
+
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "{" || line == "}" {
+            continue;
+        }
+        if line.ends_with('{') {
+            let name = line
+                .trim_end_matches('{')
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            current = Some(name);
+            continue;
+        }
+        if line.starts_with('}') {
+            flush(&mut out, &mut current, &mut cpu, &mut mem);
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim().trim_matches('"');
+            let value = value.trim().trim_end_matches(',').trim_matches('"');
+            match key {
+                "cpu_instructions" => cpu = value.parse().ok(),
+                "memory_bytes" => mem = value.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut out, &mut current, &mut cpu, &mut mem);
+    out
+}
+
+fn write_cost_snapshot(results: &BTreeMap<String, (u64, u64)>) {
+    let mut body = String::from("{\n");
+    for (i, (name, (cpu, mem))) in results.iter().enumerate() {
+        body.push_str(&format!(
+            "  \"{}\": {{ \"cpu_instructions\": {}, \"memory_bytes\": {} }}",
+            name, cpu, mem
+        ));
+        if i + 1 < results.len() {
+            body.push(',');
+        }
+        body.push('\n');
+    }
+    body.push_str("}\n");
+    let path = cost_snapshot_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&path, body).expect("failed to write cost snapshot");
+}
+
+/// Records the aggregate `env.cost_estimate()` CPU instruction and memory
+/// readings for the main user journeys and compares them against the committed
+/// snapshot, failing on a regression greater than `MAX_REGRESSION_PCT`.
+///
+/// Set `UPDATE_COST_SNAPSHOTS=1` to regenerate `tests/cost-snapshot.json`.
+#[test]
+fn cost_snapshot_main_journeys() {
+    let mut results: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
+    // --- Journey 1: deposit -> borrow -> accrue -> repay -> withdraw ---
+    {
+        let p = deploy();
+        let alice = Address::generate(&p.e);
+        let desk = Address::generate(&p.e);
+        p.usdc_admin.mint(&alice, &(10_000 * UNIT));
+        p.usdc_admin.mint(&desk, &(1_000 * UNIT));
+
+        let before = p.e.cost_estimate().resources();
+        let shares = p.lending.deposit(&(10_000 * UNIT), &alice, &alice, &alice);
+        p.lending.set_borrower(&Some(desk.clone()));
+        p.lending.borrow(&(4_000 * UNIT));
+        advance(&p.e, SECONDS_PER_YEAR);
+        p.lending.repay(&desk, &(4_200 * UNIT));
+        let _ = p.lending.redeem(&shares, &alice, &alice, &alice);
+        let after = p.e.cost_estimate().resources();
+
+        results.insert(
+            "lending_deposit_borrow_repay_withdraw".to_string(),
+            (
+                after.instructions().saturating_sub(before.instructions()),
+                after.memory_bytes().saturating_sub(before.memory_bytes()),
+            ),
+        );
+    }
+
+    // --- Journey 2: stake -> claim -> request_unstake -> unstake ---
+    {
+        let p = deploy();
+        let bob = Address::generate(&p.e);
+        p.lp_admin.mint(&bob, &(1_000 * UNIT));
+        p.staking.fund_rewards(&p.owner, &(100_000 * UNIT));
+
+        let before = p.e.cost_estimate().resources();
+        p.staking.stake(&bob, &(1_000 * UNIT));
+        advance(&p.e, SECONDS_PER_YEAR / 2);
+        let _ = p.staking.claim(&bob);
+        p.staking.request_unstake(&bob);
+        advance(&p.e, COOLDOWN);
+        let _ = p.staking.unstake(&bob);
+        let after = p.e.cost_estimate().resources();
+
+        results.insert(
+            "staking_stake_claim_unstake".to_string(),
+            (
+                after.instructions().saturating_sub(before.instructions()),
+                after.memory_bytes().saturating_sub(before.memory_bytes()),
+            ),
+        );
+    }
+
+    if std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1") {
+        write_cost_snapshot(&results);
+        return;
+    }
+
+    let path = cost_snapshot_path();
+    let raw = fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "missing cost snapshot at {}: {}. Run with UPDATE_COST_SNAPSHOTS=1 to generate it.",
+            path.display(),
+            err
+        )
+    });
+    let baseline = parse_cost_snapshot(&raw);
+
+    for (name, (cpu, mem)) in &results {
+        let (base_cpu, base_mem) = baseline.get(name).copied().unwrap_or_else(|| {
+            panic!(
+                "cost snapshot has no baseline for '{}'. Run with UPDATE_COST_SNAPSHOTS=1 to regenerate.",
+                name
+            )
+        });
+
+        let check = |label: &str, current: u64, base: u64| {
+            if base == 0 {
+                return;
+            }
+            let pct = (current as f64 - base as f64) / base as f64 * 100.0;
+            assert!(
+                pct <= MAX_REGRESSION_PCT,
+                "{} for '{}' regressed by {:.2}% (baseline {}, current {}); limit is {}%",
+                label,
+                name,
+                pct,
+                base,
+                current,
+                MAX_REGRESSION_PCT
+            );
+        };
+
+        check("cpu_instructions", *cpu, base_cpu);
+        check("memory_bytes", *mem, base_mem);
+    }
 }
