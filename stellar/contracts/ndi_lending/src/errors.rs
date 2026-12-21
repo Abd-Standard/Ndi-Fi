@@ -30,4 +30,6 @@ pub enum LendingError {
     InvalidCap = 11,
     /// Arithmetic overflow.
     MathOverflow = 12,
+    /// No pending admin proposal exists.
+    NoPendingAdmin = 13,
 }
