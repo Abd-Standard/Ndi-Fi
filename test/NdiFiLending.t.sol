@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import {Test, console} from "forge-std/Test.sol";
 import {NdiFiLending} from "../src/NdiFiLending.sol";
 import {ERC20} from "lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
+import {AggregatorV3Interface} from "lib/chainlink-brownie-contracts/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
 
 // Simple mintable ERC20
 contract MockERC20 is ERC20 {
@@ -14,9 +15,306 @@ contract MockERC20 is ERC20 {
     }
 }
 
+/// @notice Configurable Chainlink-style price feed mock for unit tests.
+contract MockPriceFeed is AggregatorV3Interface {
+    uint8 private immutable _decimals;
+    int256 public answer;
+    uint256 public updatedAt;
+    uint80 public roundId;
+    uint80 public answeredInRound;
+
+    constructor(uint8 decimals_, int256 initialAnswer) {
+        _decimals = decimals_;
+        answer = initialAnswer;
+        updatedAt = block.timestamp;
+        roundId = 1;
+        answeredInRound = 1;
+    }
+
+    function decimals() external view override returns (uint8) {
+        return _decimals;
+    }
+
+    function description() external pure override returns (string memory) {
+        return "MockPriceFeed";
+    }
+
+    function version() external pure override returns (uint256) {
+        return 4;
+    }
+
+    function setAnswer(int256 newAnswer) external {
+        answer = newAnswer;
+        updatedAt = block.timestamp;
+    }
+
+    function setUpdatedAt(uint256 newUpdatedAt) external {
+        updatedAt = newUpdatedAt;
+    }
+
+    function setRound(uint80 newRoundId, uint80 newAnsweredInRound) external {
+        roundId = newRoundId;
+        answeredInRound = newAnsweredInRound;
+    }
+
+    function getRoundData(uint80)
+        external
+        view
+        override
+        returns (uint80, int256, uint256, uint256, uint80)
+    {
+        return (roundId, answer, updatedAt, updatedAt, answeredInRound);
+    }
+
+    function latestRoundData()
+        external
+        view
+        override
+        returns (uint80, int256, uint256, uint256, uint80)
+    {
+        return (roundId, answer, updatedAt, updatedAt, answeredInRound);
+    }
+}
+
 contract NdiFiLendingTest is Test {
-    function test_NdiFiLending() public pure {
-        assertTrue(true, "NdiFiLending contract test placeholder");
+    NdiFiLending internal lending;
+    MockERC20 internal asset;
+    MockPriceFeed internal feed;
+
+    address internal owner = address(0x0WNER);
+    address internal alice = address(0xA11CE);
+    address internal bob = address(0xB0B);
+    address internal liquidator = address(0x11Q);
+
+    uint256 internal constant HEARTBEAT = 1 hours;
+    uint256 internal constant CLOSE_FACTOR_BPS = 5_000; // 50%
+
+    function setUp() public {
+        asset = new MockERC20();
+        feed = new MockPriceFeed(8, 2_000e8);
+        lending = new NdiFiLending(address(asset), owner);
+
+        // Register the collateral feed with an 8-decimal price and a heartbeat.
+        vm.startPrank(owner);
+        lending.setPriceFeed(address(asset), address(feed), HEARTBEAT);
+        vm.stopPrank();
+
+        asset.mint(alice, 100_000e18);
+        asset.mint(bob, 100_000e18);
+        asset.mint(liquidator, 100_000e18);
+
+        vm.prank(alice);
+        asset.approve(address(lending), type(uint256).max);
+        vm.prank(bob);
+        asset.approve(address(lending), type(uint256).max);
+        vm.prank(liquidator);
+        asset.approve(address(lending), type(uint256).max);
+    }
+
+    // ---------------------------------------------------------------------
+    // Feed staleness / heartbeat
+    // ---------------------------------------------------------------------
+
+    function test_RevertWhen_PriceIsStale() public {
+        vm.warp(block.timestamp + HEARTBEAT + 1);
+        vm.expectRevert(NdiFiLending.StalePrice.selector);
+        lending.getCollateralPrice(address(asset));
+    }
+
+    function test_PriceIsFreshWithinHeartbeat() public {
+        vm.warp(block.timestamp + HEARTBEAT - 1);
+        uint256 price = lending.getCollateralPrice(address(asset));
+        assertEq(price, 2_000e18, "price should be normalized to 18 decimals");
+    }
+
+    function test_RevertWhen_RoundIsIncomplete() public {
+        feed.setRound(2, 1);
+        vm.expectRevert(NdiFiLending.IncompleteRound.selector);
+        lending.getCollateralPrice(address(asset));
+    }
+
+    function test_HeartbeatIsConfigurablePerFeed() public {
+        vm.prank(owner);
+        lending.setPriceFeed(address(asset), address(feed), 1 days);
+
+        vm.warp(block.timestamp + 2 hours);
+        uint256 price = lending.getCollateralPrice(address(asset));
+        assertEq(price, 2_000e18);
+    }
+
+    // ---------------------------------------------------------------------
+    // Non-positive prices and decimal normalization
+    // ---------------------------------------------------------------------
+
+    function test_RevertWhen_PriceIsZero() public {
+        feed.setAnswer(0);
+        vm.expectRevert(NdiFiLending.PriceError.selector);
+        lending.getCollateralPrice(address(asset));
+    }
+
+    function test_RevertWhen_PriceIsNegative() public {
+        feed.setAnswer(-1);
+        vm.expectRevert(NdiFiLending.PriceError.selector);
+        lending.getCollateralPrice(address(asset));
+    }
+
+    function test_NormalizesNonEightDecimalFeed() public {
+        MockPriceFeed feed18 = new MockPriceFeed(18, 1_500e18);
+        vm.prank(owner);
+        lending.setPriceFeed(address(asset), address(feed18), HEARTBEAT);
+
+        assertEq(lending.getCollateralPrice(address(asset)), 1_500e18);
+    }
+
+    function test_NormalizesSixDecimalFeed() public {
+        MockPriceFeed feed6 = new MockPriceFeed(6, 1_500e6);
+        vm.prank(owner);
+        lending.setPriceFeed(address(asset), address(feed6), HEARTBEAT);
+
+        assertEq(lending.getCollateralPrice(address(asset)), 1_500e18);
+    }
+
+    // ---------------------------------------------------------------------
+    // Partial liquidations and close factor
+    // ---------------------------------------------------------------------
+
+    function _openPosition(uint256 collateralAmount, uint256 borrowAmount) internal {
+        vm.startPrank(alice);
+        lending.deposit(collateralAmount);
+        lending.borrow(borrowAmount);
+        vm.stopPrank();
+    }
+
+    function _makeUnderwater() public {
+        // Drop the price so the position becomes liquidatable.
+        feed.setAnswer(1_000e8);
+    }
+
+    function test_CloseFactorCapsRepayment() public {
+        _openPosition(10e18, 5_000e18);
+        _makeUnderwater();
+
+        uint256 debtBefore = lending.debtOf(alice);
+        uint256 maxRepay = (debtBefore * CLOSE_FACTOR_BPS) / 10_000;
+
+        vm.prank(liquidator);
+        lending.liquidate(alice, maxRepay);
+
+        assertEq(
+            lending.debtOf(alice),
+            debtBefore - maxRepay,
+            "remaining loan should stay active after partial liquidation"
+        );
+        assertGt(lending.debtOf(alice), 0, "loan must remain active");
+    }
+
+    function test_PartialLiquidationPaysProportionalCollateralPlusPenalty() public {
+        _openPosition(10e18, 5_000e18);
+        _makeUnderwater();
+
+        uint256 repayAmount = 1_000e18;
+        uint256 collateralBefore = lending.collateralOf(alice);
+        uint256 liquidatorBefore = asset.balanceOf(liquidator);
+
+        vm.prank(liquidator);
+        lending.liquidate(alice, repayAmount);
+
+        uint256 collateralSeized = collateralBefore - lending.collateralOf(alice);
+        uint256 expectedBase = (repayAmount * 1e18) / lending.getCollateralPrice(address(asset));
+        uint256 penaltyBps = lending.liquidationPenaltyBps();
+        uint256 expectedSeized = expectedBase + (expectedBase * penaltyBps) / 10_000;
+
+        assertApproxEqAbs(collateralSeized, expectedSeized, 1e6, "seized collateral mismatch");
+        assertEq(
+            asset.balanceOf(liquidator),
+            liquidatorBefore - repayAmount,
+            "liquidator should have repaid the debt asset"
+        );
+    }
+
+    function test_FullLiquidationAtCloseFactorCap() public {
+        _openPosition(10e18, 5_000e18);
+        _makeUnderwater();
+
+        uint256 debtBefore = lending.debtOf(alice);
+        uint256 maxRepay = (debtBefore * CLOSE_FACTOR_BPS) / 10_000;
+
+        vm.prank(liquidator);
+        lending.liquidate(alice, maxRepay);
+
+        assertEq(lending.debtOf(alice), debtBefore - maxRepay);
+    }
+
+    function test_OverRepayIsClampedOrReverts() public {
+        _openPosition(10e18, 5_000e18);
+        _makeUnderwater();
+
+        uint256 debtBefore = lending.debtOf(alice);
+        uint256 maxRepay = (debtBefore * CLOSE_FACTOR_BPS) / 10_000;
+
+        vm.prank(liquidator);
+        try lending.liquidate(alice, debtBefore) {
+            // Clamped path: repayment must never exceed the close factor cap.
+            assertEq(
+                lending.debtOf(alice),
+                debtBefore - maxRepay,
+                "over-repay should be clamped to close factor"
+            );
+        } catch {
+            // Reverting path is also acceptable.
+            assertEq(lending.debtOf(alice), debtBefore, "debt unchanged on revert");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Two-step ownership transfer
+    // ---------------------------------------------------------------------
+
+    function test_ProposeAndAcceptOwnership() public {
+        vm.prank(owner);
+        lending.proposeOwner(bob);
+
+        assertEq(lending.pendingOwner(), bob, "pending owner should be recorded");
+
+        vm.prank(bob);
+        lending.acceptOwner();
+
+        assertEq(lending.owner(), bob, "ownership should transfer on accept");
+        assertEq(lending.pendingOwner(), address(0), "pending owner should be cleared");
+    }
+
+    function test_RevokePendingOwner() public {
+        vm.prank(owner);
+        lending.proposeOwner(bob);
+
+        vm.prank(owner);
+        lending.proposeOwner(address(0));
+
+        assertEq(lending.pendingOwner(), address(0), "proposal should be revoked");
+
+        vm.prank(bob);
+        vm.expectRevert();
+        lending.acceptOwner();
+    }
+
+    function test_RenounceOwnership() public {
+        vm.prank(owner);
+        lending.renounceOwnership();
+
+        assertEq(lending.owner(), address(0), "owner should be renounced");
+    }
+
+    function test_UnauthorizedCannotProposeOrAccept() public {
+        vm.prank(alice);
+        vm.expectRevert();
+        lending.proposeOwner(bob);
+
+        vm.prank(owner);
+        lending.proposeOwner(bob);
+
+        vm.prank(alice);
+        vm.expectRevert();
+        lending.acceptOwner();
     }
 }
 
