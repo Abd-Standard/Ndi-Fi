@@ -25,6 +25,15 @@ const ENV = {
 /** Refresh interval in milliseconds. */
 const REFRESH_MS = 60_000;
 
+/** Lending metrics refresh interval in milliseconds. */
+const LENDING_REFRESH_MS = 30_000;
+
+/** Utilisation threshold (percent) above which a withdrawal warning is shown. */
+const UTILISATION_WARN_PCT = 90;
+
+/** Unstake cooldown countdown tick interval in milliseconds. */
+const COUNTDOWN_TICK_MS = 1_000;
+
 // ── DOM references ────────────────────────────────────────────────────────────
 
 const $ = (id) => document.getElementById(id);
@@ -42,6 +51,17 @@ const els = {
   shareConfirm: $('share-confirm'),
   updatedTime:  $('stats-updated'),
   networkBadge: $('network-badge'),
+  // Lending metrics (issue #392)
+  lendingUtil:       $('lending-utilisation'),
+  lendingLiquidity:  $('lending-available-liquidity'),
+  lendingCap:        $('lending-deposit-cap'),
+  lendingWarn:       $('lending-utilisation-warning'),
+  lendingError:      $('lending-error'),
+  lendingRetryBtn:   $('btn-lending-retry'),
+  lendingSection:    $('lending-metrics'),
+  // Unstake cooldown (issue #393)
+  unstakeCountdown:  $('unstake-countdown'),
+  unstakeBtn:        $('btn-unstake'),
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -171,6 +191,207 @@ async function refresh() {
   }
 }
 
+// ── Lending metrics (issue #392) ──────────────────────────────────────────────
+
+/**
+ * Pure: decide whether utilisation should trigger the withdrawal warning.
+ * @param {number} utilisationPct  0–100
+ * @returns {boolean}
+ */
+export function isUtilisationHigh(utilisationPct) {
+  return Number.isFinite(utilisationPct) && utilisationPct > UTILISATION_WARN_PCT;
+}
+
+/**
+ * Pure: normalise raw lending contract values into display-ready numbers.
+ * Accepts either percentages (0–100) or fractions (0–1) for utilisation.
+ * @param {{utilisation?: number, availableLiquidity?: number, depositCap?: number}} raw
+ * @returns {{utilisationPct: number, availableLiquidity: number, depositCap: number}}
+ */
+export function normaliseLendingMetrics(raw = {}) {
+  let util = Number(raw.utilisation);
+  if (Number.isFinite(util) && util >= 0 && util <= 1) util *= 100;
+  return {
+    utilisationPct: Number.isFinite(util) ? util : NaN,
+    availableLiquidity: Number(raw.availableLiquidity),
+    depositCap: Number(raw.depositCap),
+  };
+}
+
+/** Set the lending section's loading state. */
+function setLendingLoading(loading) {
+  if (!els.lendingSection) return;
+  els.lendingSection.setAttribute('aria-busy', loading ? 'true' : 'false');
+  for (const el of [els.lendingUtil, els.lendingLiquidity, els.lendingCap]) {
+    if (!el) continue;
+    if (loading) el.textContent = '…';
+  }
+}
+
+/** Show or hide the lending error block. */
+function setLendingError(visible) {
+  if (!els.lendingError) return;
+  els.lendingError.hidden = !visible;
+}
+
+/**
+ * Fetch lending vault metrics: utilization(), available_liquidity(), deposit cap.
+ * @returns {Promise<{utilisationPct: number, availableLiquidity: number, depositCap: number}>}
+ */
+async function fetchLendingMetrics() {
+  if (ENV.apiBase) {
+    const res = await fetch(`${ENV.apiBase}/api/lending/metrics`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return normaliseLendingMetrics(await res.json());
+  }
+
+  // Fallback: simulated values when no API is configured.
+  await new Promise((r) => setTimeout(r, 300));
+  return normaliseLendingMetrics({
+    utilisation: 0.72,
+    availableLiquidity: 340_000,
+    depositCap: 1_000_000,
+  });
+}
+
+/** Render lending metrics and the utilisation warning. */
+function renderLendingMetrics(metrics) {
+  setMetric(els.lendingUtil, fmtPct(metrics.utilisationPct));
+  setMetric(els.lendingLiquidity, fmtToken(metrics.availableLiquidity, 'NDI'));
+  setMetric(els.lendingCap, fmtToken(metrics.depositCap, 'NDI'));
+
+  const high = isUtilisationHigh(metrics.utilisationPct);
+  if (els.lendingWarn) {
+    els.lendingWarn.hidden = !high;
+    els.lendingWarn.textContent = high
+      ? `High utilisation (${fmtPct(metrics.utilisationPct)}) — withdrawals may be limited.`
+      : '';
+  }
+}
+
+async function refreshLending() {
+  setLendingError(false);
+  setLendingLoading(true);
+  try {
+    const metrics = await fetchLendingMetrics();
+    renderLendingMetrics(metrics);
+  } catch (err) {
+    console.warn('[ndi-stats] lending fetch failed:', err.message);
+    setLendingError(true);
+  } finally {
+    setLendingLoading(false);
+  }
+}
+
+// ── Unstake cooldown countdown (issue #393) ───────────────────────────────────
+
+/**
+ * Pure: compute remaining unstake cooldown in milliseconds.
+ *
+ * Uses ledger time (not the local clock) so client clock skew cannot make the
+ * countdown appear ready early or late.
+ *
+ * @param {object} params
+ * @param {number} params.unstakeRequestedAt  stake.unstake_requested_at (ledger seconds)
+ * @param {number} params.cooldown            config.cooldown (seconds)
+ * @param {number} params.ledgerTime          current ledger time (seconds)
+ * @returns {{remainingMs: number, ready: boolean}}
+ */
+export function computeUnstakeCountdown({ unstakeRequestedAt, cooldown, ledgerTime }) {
+  const requested = Number(unstakeRequestedAt);
+  const cd = Number(cooldown);
+  const now = Number(ledgerTime);
+  if (!Number.isFinite(requested) || !Number.isFinite(cd) || !Number.isFinite(now)) {
+    return { remainingMs: 0, ready: true };
+  }
+  const readyAt = requested + cd;
+  const remainingSec = Math.max(0, readyAt - now);
+  return { remainingMs: remainingSec * 1000, ready: remainingSec <= 0 };
+}
+
+/**
+ * Pure: format a millisecond duration as a countdown string (e.g. "1h 02m 05s").
+ * @param {number} ms
+ * @returns {string}
+ */
+export function formatCountdown(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  const totalSec = Math.ceil(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const parts = [];
+  if (h > 0) parts.push(`${h}h`);
+  if (h > 0 || m > 0) parts.push(`${String(m).padStart(2, '0')}m`);
+  parts.push(`${String(s).padStart(2, '0')}s`);
+  return parts.join(' ');
+}
+
+/**
+ * Fetch current ledger time (seconds) from the chain/RPC.
+ * Falls back to local time only if no source is available.
+ * @returns {Promise<number>}
+ */
+async function fetchLedgerTime() {
+  if (ENV.apiBase) {
+    const res = await fetch(`${ENV.apiBase}/api/ledger/time`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const t = Number(data?.ledgerTime ?? data?.time);
+      if (Number.isFinite(t)) return t;
+    }
+  }
+  return Math.floor(Date.now() / 1000);
+}
+
+/**
+ * Start the unstake cooldown countdown.
+ * @param {{unstakeRequestedAt: number, cooldown: number}} stakeConfig
+ * @returns {() => void} stop function
+ */
+export function startUnstakeCountdown({ unstakeRequestedAt, cooldown }) {
+  let timer = null;
+  let stopped = false;
+
+  const render = async () => {
+    if (stopped) return;
+    const ledgerTime = await fetchLedgerTime();
+    const { remainingMs, ready } = computeUnstakeCountdown({
+      unstakeRequestedAt,
+      cooldown,
+      ledgerTime,
+    });
+
+    if (els.unstakeCountdown) {
+      els.unstakeCountdown.textContent = ready
+        ? 'Unstake available'
+        : `Unstake available in ${formatCountdown(remainingMs)}`;
+    }
+    if (els.unstakeBtn) {
+      els.unstakeBtn.disabled = !ready;
+      els.unstakeBtn.setAttribute('aria-disabled', ready ? 'false' : 'true');
+    }
+    if (ready && timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  render();
+  timer = setInterval(render, COUNTDOWN_TICK_MS);
+
+  return () => {
+    stopped = true;
+    if (timer) clearInterval(timer);
+  };
+}
+
 // ── Share / copy link ─────────────────────────────────────────────────────────
 
 function initShareButton() {
@@ -208,6 +429,10 @@ els.retryBtn?.addEventListener('click', refresh);
 
 // Initial load
 refresh();
+refreshLending();
 
 // Auto-refresh
 setInterval(refresh, REFRESH_MS);
+setInterval(refreshLending, LENDING_REFRESH_MS);
+
+els.lendingRetryBtn?.addEventListener('click', refreshLending);
