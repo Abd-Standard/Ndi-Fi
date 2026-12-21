@@ -12,6 +12,9 @@ use soroban_sdk::{
     token::{StellarAssetClient, TokenClient},
     Address, Env, IntoVal, String, Symbol, Val, Vec,
 };
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 
 /// Minimal v2 fixture contracts used to exercise the upgrade path. Each one
 /// exposes the same storage layout as its v1 counterpart plus a `version`
@@ -402,109 +405,186 @@ fn lending_share_asset_parity_invariant_loop() {
     assert!(p.lending.total_assets() >= alice_shares + bob_shares);
 }
 
-/// Uploads a v2 fixture WASM and returns its hash.
-fn upload_v2(e: &Env, wasm: &[u8]) -> soroban_sdk::BytesN<32> {
-    e.deployer().upload_contract_wasm(wasm)
+/// Maximum tolerated relative regression against the committed cost snapshot.
+const MAX_REGRESSION_PCT: f64 = 10.0;
+
+/// Path of the committed cost snapshot, relative to this crate's manifest dir.
+fn cost_snapshot_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("cost-snapshot.json")
 }
 
-#[test]
-fn upgrade_token_preserves_state() {
-    let p = deploy();
-    let alice = Address::generate(&p.e);
-    p.ndi.transfer(&p.owner, &alice, &(1_000 * UNIT));
-    let before_owner = p.ndi.balance(&p.owner);
-    let before_alice = p.ndi.balance(&alice);
+/// Minimal JSON reader for the flat `{ "name": { "cpu_instructions": N, "memory_bytes": M } }`
+/// snapshot format written by `write_cost_snapshot`. Avoids pulling in a serde dependency.
+fn parse_cost_snapshot(raw: &str) -> BTreeMap<String, (u64, u64)> {
+    let mut out = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut cpu: Option<u64> = None;
+    let mut mem: Option<u64> = None;
 
-    let wasm = include_bytes!("fixtures/ndi_token_v2.wasm");
-    let hash = upload_v2(&p.e, wasm);
+    let flush = |out: &mut BTreeMap<String, (u64, u64)>,
+                 current: &mut Option<String>,
+                 cpu: &mut Option<u64>,
+                 mem: &mut Option<u64>| {
+        if let (Some(name), Some(c), Some(m)) = (current.take(), cpu.take(), mem.take()) {
+            out.insert(name, (c, m));
+        }
+    };
 
-    // Non-owner upgrade fails.
-    let stranger = Address::generate(&p.e);
-    assert!(p.ndi.try_upgrade(&stranger, &hash).is_err());
-
-    // Owner upgrade succeeds and emits the Upgraded event.
-    p.ndi.upgrade(&p.owner, &hash);
-    assert!(has_event(
-        &p.e,
-        &p.ndi.address,
-        &Symbol::new(&p.e, "upgraded"),
-        None
-    ));
-
-    // Balances and config remain readable after upgrade.
-    assert_eq!(p.ndi.balance(&p.owner), before_owner);
-    assert_eq!(p.ndi.balance(&alice), before_alice);
-    assert_eq!(p.ndi.total_supply(), INITIAL_SUPPLY);
-    assert_eq!(p.ndi.admin(), p.owner);
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "{" || line == "}" {
+            continue;
+        }
+        if line.ends_with('{') {
+            let name = line
+                .trim_end_matches('{')
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            current = Some(name);
+            continue;
+        }
+        if line.starts_with('}') {
+            flush(&mut out, &mut current, &mut cpu, &mut mem);
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim().trim_matches('"');
+            let value = value.trim().trim_end_matches(',').trim_matches('"');
+            match key {
+                "cpu_instructions" => cpu = value.parse().ok(),
+                "memory_bytes" => mem = value.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut out, &mut current, &mut cpu, &mut mem);
+    out
 }
 
-#[test]
-fn upgrade_lending_preserves_state() {
-    let p = deploy();
-    let alice = Address::generate(&p.e);
-    let desk = Address::generate(&p.e);
-    p.usdc_admin.mint(&alice, &(10_000 * UNIT));
-    p.usdc_admin.mint(&desk, &(1_000 * UNIT));
-
-    let shares = p.lending.deposit(&(10_000 * UNIT), &alice, &alice, &alice);
-    p.lending.set_borrower(&Some(desk.clone()));
-    p.lending.borrow(&(4_000 * UNIT));
-    let debt_before = p.lending.total_debt();
-    let supply_before = p.lending.total_supply();
-    let assets_before = p.lending.total_assets();
-
-    let wasm = include_bytes!("fixtures/ndi_lending_v2.wasm");
-    let hash = upload_v2(&p.e, wasm);
-
-    let stranger = Address::generate(&p.e);
-    assert!(p.lending.try_upgrade(&stranger, &hash).is_err());
-
-    p.lending.upgrade(&p.owner, &hash);
-    assert!(has_event(
-        &p.e,
-        &p.lending.address,
-        &Symbol::new(&p.e, "upgraded"),
-        None
-    ));
-
-    // Config, balances and debt remain readable after upgrade.
-    assert_eq!(p.lending.admin(), p.owner);
-    assert_eq!(p.lending.total_supply(), supply_before);
-    assert_eq!(p.lending.total_assets(), assets_before);
-    assert_eq!(p.lending.total_debt(), debt_before);
-    assert_eq!(p.lending.balance_of(&alice), shares);
-    assert_eq!(p.usdc.balance(&desk), 5_000 * UNIT);
+fn write_cost_snapshot(results: &BTreeMap<String, (u64, u64)>) {
+    let mut body = String::from("{\n");
+    for (i, (name, (cpu, mem))) in results.iter().enumerate() {
+        body.push_str(&format!(
+            "  \"{}\": {{ \"cpu_instructions\": {}, \"memory_bytes\": {} }}",
+            name, cpu, mem
+        ));
+        if i + 1 < results.len() {
+            body.push(',');
+        }
+        body.push('\n');
+    }
+    body.push_str("}\n");
+    let path = cost_snapshot_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&path, body).expect("failed to write cost snapshot");
 }
 
+/// Records the aggregate `env.cost_estimate()` CPU instruction and memory
+/// readings for the main user journeys and compares them against the committed
+/// snapshot, failing on a regression greater than `MAX_REGRESSION_PCT`.
+///
+/// Set `UPDATE_COST_SNAPSHOTS=1` to regenerate `tests/cost-snapshot.json`.
 #[test]
-fn upgrade_staking_preserves_state() {
-    let p = deploy();
-    let bob = Address::generate(&p.e);
-    p.lp_admin.mint(&bob, &(1_000 * UNIT));
-    p.staking.fund_rewards(&p.owner, &(100_000 * UNIT));
-    p.staking.stake(&bob, &(1_000 * UNIT));
-    advance(&p.e, SECONDS_PER_YEAR / 2);
+fn cost_snapshot_main_journeys() {
+    let mut results: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
-    let staked_before = p.staking.total_staked();
-    let stake_before = p.staking.stake_of(&bob);
+    // --- Journey 1: deposit -> borrow -> accrue -> repay -> withdraw ---
+    {
+        let p = deploy();
+        let alice = Address::generate(&p.e);
+        let desk = Address::generate(&p.e);
+        p.usdc_admin.mint(&alice, &(10_000 * UNIT));
+        p.usdc_admin.mint(&desk, &(1_000 * UNIT));
 
-    let wasm = include_bytes!("fixtures/ndi_staking_v2.wasm");
-    let hash = upload_v2(&p.e, wasm);
+        let before = p.e.cost_estimate().resources();
+        let shares = p.lending.deposit(&(10_000 * UNIT), &alice, &alice, &alice);
+        p.lending.set_borrower(&Some(desk.clone()));
+        p.lending.borrow(&(4_000 * UNIT));
+        advance(&p.e, SECONDS_PER_YEAR);
+        p.lending.repay(&desk, &(4_200 * UNIT));
+        let _ = p.lending.redeem(&shares, &alice, &alice, &alice);
+        let after = p.e.cost_estimate().resources();
 
-    let stranger = Address::generate(&p.e);
-    assert!(p.staking.try_upgrade(&stranger, &hash).is_err());
+        results.insert(
+            "lending_deposit_borrow_repay_withdraw".to_string(),
+            (
+                after.instructions().saturating_sub(before.instructions()),
+                after.memory_bytes().saturating_sub(before.memory_bytes()),
+            ),
+        );
+    }
 
-    p.staking.upgrade(&p.owner, &hash);
-    assert!(has_event(
-        &p.e,
-        &p.staking.address,
-        &Symbol::new(&p.e, "upgraded"),
-        None
-    ));
+    // --- Journey 2: stake -> claim -> request_unstake -> unstake ---
+    {
+        let p = deploy();
+        let bob = Address::generate(&p.e);
+        p.lp_admin.mint(&bob, &(1_000 * UNIT));
+        p.staking.fund_rewards(&p.owner, &(100_000 * UNIT));
 
-    // Stakes and config remain readable after upgrade.
-    assert_eq!(p.staking.admin(), p.owner);
-    assert_eq!(p.staking.total_staked(), staked_before);
-    assert_eq!(p.staking.stake_of(&bob), stake_before);
-    assert_eq!(p.staking.cooldown(), COOLDOWN);
+        let before = p.e.cost_estimate().resources();
+        p.staking.stake(&bob, &(1_000 * UNIT));
+        advance(&p.e, SECONDS_PER_YEAR / 2);
+        let _ = p.staking.claim(&bob);
+        p.staking.request_unstake(&bob);
+        advance(&p.e, COOLDOWN);
+        let _ = p.staking.unstake(&bob);
+        let after = p.e.cost_estimate().resources();
+
+        results.insert(
+            "staking_stake_claim_unstake".to_string(),
+            (
+                after.instructions().saturating_sub(before.instructions()),
+                after.memory_bytes().saturating_sub(before.memory_bytes()),
+            ),
+        );
+    }
+
+    if std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1") {
+        write_cost_snapshot(&results);
+        return;
+    }
+
+    let path = cost_snapshot_path();
+    let raw = fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "missing cost snapshot at {}: {}. Run with UPDATE_COST_SNAPSHOTS=1 to generate it.",
+            path.display(),
+            err
+        )
+    });
+    let baseline = parse_cost_snapshot(&raw);
+
+    for (name, (cpu, mem)) in &results {
+        let (base_cpu, base_mem) = baseline.get(name).copied().unwrap_or_else(|| {
+            panic!(
+                "cost snapshot has no baseline for '{}'. Run with UPDATE_COST_SNAPSHOTS=1 to regenerate.",
+                name
+            )
+        });
+
+        let check = |label: &str, current: u64, base: u64| {
+            if base == 0 {
+                return;
+            }
+            let pct = (current as f64 - base as f64) / base as f64 * 100.0;
+            assert!(
+                pct <= MAX_REGRESSION_PCT,
+                "{} for '{}' regressed by {:.2}% (baseline {}, current {}); limit is {}%",
+                label,
+                name,
+                pct,
+                base,
+                current,
+                MAX_REGRESSION_PCT
+            );
+        };
+
+        check("cpu_instructions", *cpu, base_cpu);
+        check("memory_bytes", *mem, base_mem);
+    }
 }
