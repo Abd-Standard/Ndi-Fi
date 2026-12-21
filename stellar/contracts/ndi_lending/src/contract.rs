@@ -211,6 +211,16 @@ fn accrue(e: &Env) -> Result<DebtState, LendingError> {
     Ok(debt)
 }
 
+/// Capitalises pending interest and returns both the updated debt and the full config.
+/// This avoids a second config read in entry points that need both.
+fn accrue_with_config(e: &Env) -> Result<(DebtState, Config), LendingError> {
+    let debt = debt_with_interest(e)?;
+    let mut config = read_config(e);
+    config.debt = debt.clone();
+    write_config(e, &config);
+    Ok((debt, config))
+}
+
 /// Asset tokens currently held by the vault (not lent out).
 fn idle_assets(e: &Env) -> i128 {
     Vault::total_assets(e)
@@ -341,7 +351,8 @@ impl NdiLending {
         if amount <= 0 {
             return Err(LendingError::InvalidAmount);
         }
-        let mut debt = accrue(e)?;
+        // Read config once: accrue_with_config returns both debt and config
+        let (mut debt, mut config) = accrue_with_config(e)?;
         if amount > idle_assets(e) {
             return Err(LendingError::InsufficientLiquidity);
         }
@@ -349,7 +360,6 @@ impl NdiLending {
             .amount
             .checked_add(amount)
             .ok_or(LendingError::MathOverflow)?;
-        let mut config = read_config(e);
         config.debt = debt.clone();
         write_config(e, &config);
 
@@ -376,13 +386,13 @@ impl NdiLending {
         if amount <= 0 {
             return Err(LendingError::InvalidAmount);
         }
-        let mut debt = accrue(e)?;
+        // Read config once: accrue_with_config returns both debt and config
+        let (mut debt, mut config) = accrue_with_config(e)?;
         if debt.amount == 0 {
             return Err(LendingError::NoDebt);
         }
         let paid = amount.min(debt.amount);
         debt.amount -= paid;
-        let mut config = read_config(e);
         config.debt = debt.clone();
         write_config(e, &config);
 
@@ -533,8 +543,8 @@ impl NdiLending {
 
     /// Second step of a two-step admin transfer. Only the pending admin may
     /// accept, and must authorise the call.
-    pub fn accept_admin(e: &Env) {
-        let pending = read_pending_admin(e).unwrap_or_else(|| fail(e, LendingError::NoPendingAdmin));
+    pub fn accept_admin(e: &Env) -> Result<(), LendingError> {
+        let pending = read_pending_admin(e).ok_or(LendingError::NoPendingAdmin)?;
         pending.require_auth();
         let old_admin = ownable::get_owner(e);
         ownable::set_owner(e, &pending);
@@ -545,6 +555,7 @@ impl NdiLending {
         }
         .publish(e);
         extend_instance(e);
+        Ok(())
     }
 
     /// Directly sets the admin/owner. Owner only, with explicit auth check.
