@@ -14,7 +14,7 @@ pub mod interest;
 mod test;
 
 pub use contract::{
-    Borrowed, BorrowerUpdated, DepositCapUpdated, EmergencyWithdrawn, InterestRateUpdated,
-    NdiLending, NdiLendingClient, Repaid,
+    AdminChanged, AdminProposed, Borrowed, BorrowerUpdated, DepositCapUpdated, EmergencyWithdrawn,
+    InterestRateUpdated, NdiLending, NdiLendingClient, Repaid, Upgraded,
 };
 pub use errors::LendingError;

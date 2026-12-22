@@ -10,6 +10,6 @@ mod contract;
 mod test;
 
 pub use contract::{
-    NdiToken, NdiTokenClient, RewardDistributed, TokenError, TokensRecovered, DECIMALS,
-    INITIAL_SUPPLY, MAX_SUPPLY,
+    AdminChanged, AdminProposed, NdiToken, NdiTokenClient, RewardDistributed, TokenError,
+    TokensRecovered, Upgraded, DECIMALS, INITIAL_SUPPLY, MAX_SUPPLY,
 };

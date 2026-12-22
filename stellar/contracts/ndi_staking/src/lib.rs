@@ -14,7 +14,8 @@ mod errors;
 mod test;
 
 pub use contract::{
-    accrued_rewards, Config, EmergencyWithdrawn, NdiStaking, NdiStakingClient, RewardClaimed,
-    RewardsFunded, StakeInfo, Staked, UnstakeRequested, Unstaked, RATE_SCALE, SECONDS_PER_YEAR,
+    accrued_rewards, AdminChanged, AdminProposed, Config, EmergencyWithdrawn, NdiStaking,
+    NdiStakingClient, RewardClaimed, RewardsFunded, StakeInfo, Staked, UnstakeRequested, Unstaked,
+    Upgraded, RATE_SCALE, SECONDS_PER_YEAR,
 };
 pub use errors::StakingError;

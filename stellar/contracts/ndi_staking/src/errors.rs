@@ -28,4 +28,8 @@ pub enum StakingError {
     InvalidConfig = 10,
     /// Arithmetic overflow.
     MathOverflow = 11,
+    /// `accept_admin` called without a pending admin proposal.
+    NoPendingAdmin = 12,
+    /// Operator is not the current owner.
+    Unauthorized = 13,
 }
