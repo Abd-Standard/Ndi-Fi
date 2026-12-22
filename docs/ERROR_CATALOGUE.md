@@ -105,6 +105,25 @@ Uses `require` with string messages prefixed `"NdiPoint: "`.
 
 Soroban errors are integer-keyed `contracterror` enums. Clients receive the numeric code; map it to a message using the tables below.
 
+### Error code scheme
+
+All custom contract errors raised by Ndi-Fi Soroban contracts live in the range **1–99**. Codes are unique within a contract and are never reused once published.
+
+| Range | Owner | Notes |
+|---|---|---|
+| `1–99` | Ndi-Fi contracts (`NdiLending`, `NdiStaking`, `ndi_token`) | Custom `contracterror` variants. Each contract numbers its own enum from 1; the `(contractAddress, code)` pair is the unique key. |
+| `400+` | OpenZeppelin `stellar-tokens` modules | Reserved for upstream token extensions (e.g. `TokenError`). Do not allocate Ndi-Fi codes in this range. |
+| `1000+` | OpenZeppelin `stellar-access` / `stellar-contract-utils` modules | Reserved for upstream access-control and utility errors. |
+| `2100+` | OpenZeppelin `stellar-fungible` / `stellar-non-fungible` modules | Reserved for upstream token standard errors. |
+
+Rules enforced by unit tests in each contract crate:
+
+- Every custom error code is in `1..=99`.
+- No two variants in the same enum share a code.
+- Codes are not placed in the reserved OpenZeppelin ranges (`400+`, `1000+`, `2100+`).
+
+If a test fails with a duplicate or out-of-range code, renumber the new variant to the next free value below 100 — never shift existing codes, as clients depend on them.
+
 ### `NdiLending` — `LendingError`
 
 Source: `stellar/contracts/ndi_lending/src/errors.rs`
@@ -146,8 +165,27 @@ Source: `stellar/contracts/ndi_staking/src/errors.rs`
 
 ---
 
+### `ndi_token` — `TokenError`
+
+Source: `stellar/contracts/ndi_token/src/errors.rs`
+
+| Code | Variant | Trigger condition | Suggested user-facing message |
+|---|---|---|---|
+| 1 | `InvalidAmount` | A mint, burn, or transfer amount is zero or negative | "Amount must be greater than zero." |
+| 2 | `InsufficientBalance` | Owner does not hold enough tokens for a burn or transfer | "Insufficient token balance." |
+| 3 | `InsufficientAllowance` | Spender's allowance is below the requested transfer amount | "Allowance is too low for this transfer." |
+| 4 | `Unauthorized` | Caller is not the owner, admin, or an approved spender | "You are not authorised to perform this action." |
+| 5 | `MaxSupplyExceeded` | Mint would push total supply above `MAX_SUPPLY` | "Mint would exceed the maximum token supply." |
+| 6 | `InvalidRecipient` | Recipient is the zero address or the token contract itself | "Invalid recipient address." |
+| 7 | `InvalidSpender` | Spender is the zero address | "Invalid spender address." |
+| 8 | `InvalidOwner` | Owner is the zero address | "Invalid owner address." |
+| 9 | `MathOverflow` | An internal arithmetic operation overflowed | "Internal calculation error. Please try a smaller amount." |
+
+---
+
 ## Frontend integration notes
 
 - **EVM**: errors are ABI-encoded. Decode the `data` field of a reverted transaction against the ABI to match the selector to a custom error or extract the string from a `require`-style revert.
 - **Soroban**: the SDK surfaces the error code as an integer inside a `SorobanRpcError`. Map the `(contractAddress, code)` pair to the table above.
 - If you receive an error code not listed here, treat it as an unexpected contract version and show a generic "Transaction failed — please update the app" message.
+- Codes outside `1–99` that are not in the reserved OpenZeppelin ranges indicate a contract/client version mismatch; update the SDK before retrying.

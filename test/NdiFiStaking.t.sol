@@ -481,4 +481,133 @@ contract NdiFiStakingTest is Test {
 
         assertEq(vault.balanceOf(address(stake)), 0);
     }
+
+    // ============ Two-Step Ownership Transfer Tests ============
+
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    function testProposeOwner_EmitsEventAndSetsPending() public {
+        address newOwner = makeAddr("newOwner");
+
+        vm.expectEmit(true, true, false, false, address(stake));
+        emit OwnershipTransferStarted(owner, newOwner);
+
+        vm.prank(owner);
+        stake.proposeOwner(newOwner);
+
+        assertEq(stake.owner(), owner);
+        assertEq(stake.pendingOwner(), newOwner);
+    }
+
+    function testProposeOwner_OnlyOwner() public {
+        address newOwner = makeAddr("newOwner");
+
+        vm.prank(attacker);
+        vm.expectRevert();
+        stake.proposeOwner(newOwner);
+
+        assertEq(stake.pendingOwner(), address(0));
+    }
+
+    function testProposeOwner_ZeroAddressReverts() public {
+        vm.prank(owner);
+        vm.expectRevert();
+        stake.proposeOwner(address(0));
+    }
+
+    function testAcceptOwner_CompletesTransfer() public {
+        address newOwner = makeAddr("newOwner");
+
+        vm.prank(owner);
+        stake.proposeOwner(newOwner);
+
+        vm.expectEmit(true, true, false, false, address(stake));
+        emit OwnershipTransferred(owner, newOwner);
+
+        vm.prank(newOwner);
+        stake.acceptOwner();
+
+        assertEq(stake.owner(), newOwner);
+        assertEq(stake.pendingOwner(), address(0));
+    }
+
+    function testAcceptOwner_OnlyPendingOwner() public {
+        address newOwner = makeAddr("newOwner");
+
+        vm.prank(owner);
+        stake.proposeOwner(newOwner);
+
+        vm.prank(attacker);
+        vm.expectRevert();
+        stake.acceptOwner();
+
+        vm.prank(owner);
+        vm.expectRevert();
+        stake.acceptOwner();
+
+        assertEq(stake.owner(), owner);
+        assertEq(stake.pendingOwner(), newOwner);
+    }
+
+    function testAcceptOwner_NoProposalReverts() public {
+        vm.prank(attacker);
+        vm.expectRevert();
+        stake.acceptOwner();
+    }
+
+    function testRevokePendingOwner_ClearsProposal() public {
+        address newOwner = makeAddr("newOwner");
+
+        vm.prank(owner);
+        stake.proposeOwner(newOwner);
+
+        vm.prank(owner);
+        stake.revokePendingOwner();
+
+        assertEq(stake.pendingOwner(), address(0));
+        assertEq(stake.owner(), owner);
+
+        vm.prank(newOwner);
+        vm.expectRevert();
+        stake.acceptOwner();
+    }
+
+    function testRevokePendingOwner_OnlyOwner() public {
+        address newOwner = makeAddr("newOwner");
+
+        vm.prank(owner);
+        stake.proposeOwner(newOwner);
+
+        vm.prank(attacker);
+        vm.expectRevert();
+        stake.revokePendingOwner();
+
+        assertEq(stake.pendingOwner(), newOwner);
+    }
+
+    function testRenounceOwnership_ClearsPendingOwner() public {
+        address newOwner = makeAddr("newOwner");
+
+        vm.prank(owner);
+        stake.proposeOwner(newOwner);
+
+        vm.prank(owner);
+        stake.renounceOwnership();
+
+        assertEq(stake.owner(), address(0));
+        assertEq(stake.pendingOwner(), address(0));
+
+        vm.prank(newOwner);
+        vm.expectRevert();
+        stake.acceptOwner();
+    }
+
+    function testRenounceOwnership_OnlyOwner() public {
+        vm.prank(attacker);
+        vm.expectRevert();
+        stake.renounceOwnership();
+
+        assertEq(stake.owner(), owner);
+    }
 }

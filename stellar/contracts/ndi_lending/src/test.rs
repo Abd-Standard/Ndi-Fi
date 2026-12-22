@@ -91,6 +91,15 @@ fn advance(s: &Setup, seconds: u64) {
 }
 
 #[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.vault.version(),
+        String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn constructor_sets_config() {
     let s = setup();
     assert_eq!(s.vault.query_asset(), s.asset.address);
@@ -548,7 +557,10 @@ fn two_step_admin_transfer() {
     assert!(s.vault.try_accept_admin().is_err());
 
     sign_as(&s, &new_admin, "accept_admin", ().into_val(&s.e));
-    s.vault.accept_admin();
+    s.vault.accept_admin().unwrap();
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
+
     let changed = AdminChanged {
         old_admin: s.owner.clone(),
         new_admin: new_admin.clone(),
@@ -612,4 +624,277 @@ fn storage_footprint_is_packed() {
     assert_eq!(s.vault.total_debt(), 100 * UNIT);
     assert_eq!(s.vault.total_assets(), 1_000 * UNIT);
     assert_eq!(s.vault.available_liquidity(), 900 * UNIT);
+}
+
+/// Maximum tolerated regression versus the committed cost snapshot.
+const MAX_REGRESSION_PERCENT: u128 = 10;
+
+/// Path of the committed cost snapshot, relative to the crate root.
+const COST_SNAPSHOT_PATH: &str = "cost-snapshot.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cost {
+    cpu_insns: u64,
+    mem_bytes: u64,
+}
+
+impl Cost {
+    fn read(e: &Env) -> Self {
+        let est = e.cost_estimate();
+        Cost {
+            cpu_insns: est.cpu_insns(),
+            mem_bytes: est.mem_bytes(),
+        }
+    }
+}
+
+/// Runs `f` in a fresh environment and returns the measured cost.
+fn measure<F: FnOnce(&Setup)>(f: F) -> Cost {
+    let s = setup();
+    f(&s);
+    Cost::read(&s.e)
+}
+
+/// Measures every public entry point of `NdiLending` in a fresh setup.
+fn measure_entry_points() -> std::vec::Vec<(&'static str, Cost)> {
+    let mut out: std::vec::Vec<(&'static str, Cost)> = std::vec::Vec::new();
+
+    out.push((
+        "deposit",
+        measure(|s| {
+            s.vault.deposit(&(100 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "mint",
+        measure(|s| {
+            s.vault.mint(&(100 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "withdraw",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault
+                .withdraw(&(10 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "redeem",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.redeem(&(10 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "borrow",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+            s.vault.borrow(&(10 * UNIT));
+        }),
+    ));
+    out.push((
+        "repay",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+            s.vault.borrow(&(10 * UNIT));
+            s.vault.repay(&s.borrower, &(10 * UNIT));
+        }),
+    ));
+    out.push((
+        "set_borrower",
+        measure(|s| {
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+        }),
+    ));
+    out.push((
+        "set_deposit_cap",
+        measure(|s| {
+            s.vault.set_deposit_cap(&(1_000 * UNIT));
+        }),
+    ));
+    out.push((
+        "max_deposit",
+        measure(|s| {
+            s.vault.max_deposit(&s.user);
+        }),
+    ));
+    out.push((
+        "total_assets",
+        measure(|s| {
+            s.vault.total_assets();
+        }),
+    ));
+    out.push((
+        "total_supply",
+        measure(|s| {
+            s.vault.total_supply();
+        }),
+    ));
+    out.push((
+        "balance",
+        measure(|s| {
+            s.vault.balance(&s.user);
+        }),
+    ));
+    out.push((
+        "query_asset",
+        measure(|s| {
+            s.vault.query_asset();
+        }),
+    ));
+    out.push((
+        "decimals",
+        measure(|s| {
+            s.vault.decimals();
+        }),
+    ));
+    out.push((
+        "interest_rate",
+        measure(|s| {
+            s.vault.interest_rate();
+        }),
+    ));
+    out.push((
+        "get_owner",
+        measure(|s| {
+            s.vault.get_owner();
+        }),
+    ));
+    out.push((
+        "borrower",
+        measure(|s| {
+            s.vault.borrower();
+        }),
+    ));
+    out.push((
+        "symbol",
+        measure(|s| {
+            s.vault.symbol();
+        }),
+    ));
+    out.push((
+        "utilization",
+        measure(|s| {
+            s.vault.utilization();
+        }),
+    ));
+    out.push((
+        "available_liquidity",
+        measure(|s| {
+            s.vault.available_liquidity();
+        }),
+    ));
+    out.push((
+        "deposit_cap",
+        measure(|s| {
+            s.vault.deposit_cap();
+        }),
+    ));
+
+    out
+}
+
+/// Serialises measurements as a stable, pretty-printed JSON object.
+fn render_snapshot(entries: &[(&str, Cost)]) -> std::string::String {
+    let mut json = std::string::String::from("{\n");
+    for (i, (name, cost)) in entries.iter().enumerate() {
+        json.push_str(&std::format!(
+            "  \"{}\": {{ \"cpu_insns\": {}, \"mem_bytes\": {} }}",
+            name,
+            cost.cpu_insns,
+            cost.mem_bytes
+        ));
+        if i + 1 < entries.len() {
+            json.push(',');
+        }
+        json.push('\n');
+    }
+    json.push_str("}\n");
+    json
+}
+
+/// Extracts the `cpu_insns` and `mem_bytes` numbers for `name` from a snapshot.
+fn parse_snapshot_entry(json: &str, name: &str) -> Option<Cost> {
+    let key = std::format!("\"{}\":", name);
+    let start = json.find(&key)?;
+    let rest = &json[start + key.len()..];
+    let end = rest.find('}')?;
+    let body = &rest[..end];
+    let cpu = extract_number(body, "\"cpu_insns\":")?;
+    let mem = extract_number(body, "\"mem_bytes\":")?;
+    Some(Cost {
+        cpu_insns: cpu,
+        mem_bytes: mem,
+    })
+}
+
+fn extract_number(body: &str, field: &str) -> Option<u64> {
+    let start = body.find(field)? + field.len();
+    let digits: std::string::String = body[start..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Returns true when `current` regressed by more than `MAX_REGRESSION_PERCENT`
+/// relative to `baseline`.
+fn regressed(baseline: u64, current: u64) -> bool {
+    let allowed = (baseline as u128) * (100 + MAX_REGRESSION_PERCENT) / 100;
+    (current as u128) > allowed
+}
+
+#[test]
+fn cost_snapshot_within_budget() {
+    let entries = measure_entry_points();
+    let rendered = render_snapshot(&entries);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(COST_SNAPSHOT_PATH);
+
+    let update = std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1");
+    if update {
+        std::fs::write(&path, &rendered).expect("failed to write cost snapshot");
+        std::println!("cost snapshot updated at {}", path.display());
+        return;
+    }
+
+    let baseline = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "missing cost snapshot at {}; run with UPDATE_COST_SNAPSHOTS=1 to create it",
+            path.display()
+        )
+    });
+
+    let mut failures: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    for (name, cost) in &entries {
+        let Some(base) = parse_snapshot_entry(&baseline, name) else {
+            failures.push(std::format!("{name}: missing from committed snapshot"));
+            continue;
+        };
+        if regressed(base.cpu_insns, cost.cpu_insns) {
+            failures.push(std::format!(
+                "{name}: cpu_insns regressed from {} to {} (>{}%)",
+                base.cpu_insns,
+                cost.cpu_insns,
+                MAX_REGRESSION_PERCENT
+            ));
+        }
+        if regressed(base.mem_bytes, cost.mem_bytes) {
+            failures.push(std::format!(
+                "{name}: mem_bytes regressed from {} to {} (>{}%)",
+                base.mem_bytes,
+                cost.mem_bytes,
+                MAX_REGRESSION_PERCENT
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "cost regressions detected (run with UPDATE_COST_SNAPSHOTS=1 to refresh):\n{}",
+        failures.join("\n")
+    );
 }

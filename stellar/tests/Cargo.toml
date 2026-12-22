@@ -20,3 +20,6 @@ soroban-sdk = { workspace = true, features = ["testutils"] }
 ndi-token = { workspace = true }
 ndi-lending = { workspace = true }
 ndi-staking = { workspace = true }
+ndi-token-v2 = { workspace = true }
+ndi-lending-v2 = { workspace = true }
+ndi-staking-v2 = { workspace = true }
