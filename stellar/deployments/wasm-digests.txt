@@ -1,0 +1,3 @@
+493d2d8474257c03520be087b8f089c03179bd3eecb0750f3782883e8ec6fea4  target/wasm32v1-none/release/ndi_token.wasm
+7ce88c57924356f9f7f5808aacd0fdf00cbf7eb9a0f8f57b986c248b4e61eea7  target/wasm32v1-none/release/ndi_lending.wasm
+ea05856502da62e807005a9125d7e67eca42f7245f1231120c12a339e5aaa35c  target/wasm32v1-none/release/ndi_staking.wasm

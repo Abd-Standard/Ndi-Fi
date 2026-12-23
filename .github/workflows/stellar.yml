@@ -16,6 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  STELLAR_CLI_VERSION: "22.0.0"
 
 defaults:
   run:
@@ -54,7 +55,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build Docker image
-        run: docker build -f Dockerfile.stellar -t ndi-fi-stellar .
+        run: docker build -f ../Dockerfile.stellar -t ndi-fi-stellar ..
 
 
       - name: cargo fmt --check
@@ -66,6 +67,19 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
+      # Budget/cost snapshot tests (issue #385). Each contract has a committed
+      # snapshot under stellar/cost-snapshots/; the tests fail when any entry
+      # point's CPU instructions or memory regress by more than 10%.
+      - name: cargo test cost snapshots
+        run: |
+          set -o pipefail
+          cargo test --locked cost_snapshot -- --nocapture 2>&1 | tee /tmp/cost-snapshot.log
+          if grep -q "COST REGRESSION" /tmp/cost-snapshot.log; then
+            echo "::error::Soroban cost regression detected (>10% vs committed snapshot). See diff below."
+            grep -A 20 "COST REGRESSION" /tmp/cost-snapshot.log || true
+            exit 1
+          fi
+
       - name: stellar contract build
         run: |
           stellar --version
@@ -75,9 +89,9 @@ jobs:
             ndi-fi-stellar \
             stellar contract build --locked
           for c in ndi_token ndi_lending ndi_staking; do
-            docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" target/wasm32v1-none/release/
+            docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" \
+              target/wasm32v1-none/release/
           done
-
           docker rm stellar-build
 
       - name: Verify reproducible .wasm digests

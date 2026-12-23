@@ -1,6 +1,6 @@
 use soroban_sdk::{
     contract, contractevent, contractimpl, contracttype, panic_with_error, token, Address, BytesN,
-    Env,
+    Env, String,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_contract_utils::{
@@ -109,7 +109,7 @@ pub struct AdminProposed {
     #[topic]
     pub current_admin: Address,
     #[topic]
-    pub pending_admin: Address,
+    pub proposed_admin: Address,
 }
 
 /// Emitted when the admin changes, either via `accept_admin` or a direct
@@ -215,6 +215,16 @@ fn extend_instance(e: &Env) {
     e.storage()
         .instance()
         .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
+fn replace_owner(e: &Env, new_owner: &Address) {
+    e.storage()
+        .instance()
+        .remove(&ownable::OwnableStorageKey::Owner);
+    e.storage()
+        .instance()
+        .remove(&ownable::OwnableStorageKey::PendingOwner);
+    ownable::set_owner(e, new_owner);
 }
 
 fn config(e: &Env) -> Config {
@@ -557,6 +567,12 @@ impl NdiStaking {
         config(e)
     }
 
+    /// Returns the crate version this contract was built from.
+    pub fn version(e: &Env) -> String {
+        let _ = e;
+        env!("CARGO_PKG_VERSION").into()
+    }
+
     /// Returns the pending admin, if a two-step transfer is in flight.
     pub fn pending_admin(e: &Env) -> Option<Address> {
         read_pending_admin(e)
@@ -565,12 +581,12 @@ impl NdiStaking {
     /// First step of a two-step admin transfer. Current owner only.
     #[only_owner]
     pub fn propose_admin(e: &Env, new_admin: Address) {
-        let current = ownable::get_owner(e);
+        let current = ownable::get_owner(e).expect("owner not set");
         write_pending_admin(e, &new_admin);
         extend_instance(e);
         AdminProposed {
             current_admin: current,
-            pending_admin: new_admin,
+            proposed_admin: new_admin,
         }
         .publish(e);
     }
@@ -579,11 +595,11 @@ impl NdiStaking {
     /// accept.
     pub fn accept_admin(e: &Env) {
         let pending = read_pending_admin(e)
-            .unwrap_or_else(|| panic_with_error!(e, StakingError::Unauthorized));
+            .unwrap_or_else(|| panic_with_error!(e, StakingError::NoPendingAdmin));
         pending.require_auth();
-        let old = ownable::get_owner(e);
+        let old = ownable::get_owner(e).expect("owner not set");
         clear_pending_admin(e);
-        ownable::set_owner(e, &pending);
+        replace_owner(e, &pending);
         extend_instance(e);
         AdminChanged {
             old_admin: old,
@@ -595,27 +611,13 @@ impl NdiStaking {
     /// Directly replaces the admin. Current owner only. Emits `AdminChanged`.
     #[only_owner]
     pub fn set_admin(e: &Env, new_admin: Address) {
-        let old = ownable::get_owner(e);
+        let old = ownable::get_owner(e).expect("owner not set");
         clear_pending_admin(e);
-        ownable::set_owner(e, &new_admin);
+        replace_owner(e, &new_admin);
         extend_instance(e);
         AdminChanged {
             old_admin: old,
             new_admin,
-        }
-        .publish(e);
-    }
-
-    /// Directly transfers ownership. Current owner only. Emits `AdminChanged`.
-    #[only_owner]
-    pub fn transfer_ownership(e: &Env, new_owner: Address) {
-        let old = ownable::get_owner(e);
-        clear_pending_admin(e);
-        ownable::set_owner(e, &new_owner);
-        extend_instance(e);
-        AdminChanged {
-            old_admin: old,
-            new_admin: new_owner,
         }
         .publish(e);
     }
@@ -645,8 +647,11 @@ impl Upgradeable for NdiStaking {
     /// Replaces this contract's WASM with `new_wasm_hash` (already uploaded).
     /// Owner only. Emits `Upgraded`.
     #[only_owner]
-    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
-        let admin = ownable::get_owner(e);
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, operator: Address) {
+        let admin = ownable::get_owner(e).expect("owner not set");
+        if operator != admin {
+            panic_with_error!(e, StakingError::Unauthorized);
+        }
         upgradeable::upgrade(e, &new_wasm_hash);
         extend_instance(e);
         Upgraded {
@@ -654,5 +659,47 @@ impl Upgradeable for NdiStaking {
             new_wasm_hash,
         }
         .publish(e);
+    }
+}
+
+#[cfg(test)]
+mod version_and_error_tests {
+    use super::*;
+    use crate::errors::StakingError;
+    use soroban_sdk::Env;
+
+    #[test]
+    fn version_returns_crate_version() {
+        let env = Env::default();
+        let version = NdiStaking::version(&env);
+        assert_eq!(version, String::from_str(&env, env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn error_codes_are_unique_and_in_range() {
+        let codes: [u32; 13] = [
+            StakingError::InvalidConfig as u32,
+            StakingError::InvalidAmount as u32,
+            StakingError::StakeOutOfRange as u32,
+            StakingError::AlreadyStaked as u32,
+            StakingError::NoActiveStake as u32,
+            StakingError::NoRewards as u32,
+            StakingError::UnstakeAlreadyRequested as u32,
+            StakingError::UnstakeNotRequested as u32,
+            StakingError::CooldownNotElapsed as u32,
+            StakingError::InsufficientRewardPool as u32,
+            StakingError::MathOverflow as u32,
+            StakingError::Unauthorized as u32,
+            StakingError::InvalidState as u32,
+        ];
+        for (i, code) in codes.iter().enumerate() {
+            assert!(
+                (1..=99).contains(code),
+                "error code {code} is outside the documented 1..=99 range"
+            );
+            for other in codes.iter().skip(i + 1) {
+                assert_ne!(code, other, "duplicate error code {code}");
+            }
+        }
     }
 }

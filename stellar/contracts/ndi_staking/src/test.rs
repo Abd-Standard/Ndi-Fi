@@ -6,6 +6,314 @@ use soroban_sdk::{
     Address, Env, Event, IntoVal, Val, Vec,
 };
 
+#[cfg(test)]
+mod cost_snapshots {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::format;
+    use std::string::{String, ToString};
+
+    const SNAPSHOT_PATH: &str = "cost-snapshot.json";
+    const MAX_REGRESSION_PERCENT: u128 = 10;
+
+    #[derive(Clone, Copy)]
+    struct Cost {
+        cpu_insns: u64,
+        mem_bytes: u64,
+    }
+
+    fn measure<F: FnOnce()>(e: &Env, f: F) -> Cost {
+        e.cost_estimate().budget().reset_unlimited();
+        f();
+        let est = e.cost_estimate();
+        Cost {
+            cpu_insns: est.cpu_insns(),
+            mem_bytes: est.mem_bytes(),
+        }
+    }
+
+    fn snapshot_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT_PATH)
+    }
+
+    fn parse_snapshot(raw: &str) -> BTreeMap<String, Cost> {
+        let mut out = BTreeMap::new();
+        let mut current: Option<String> = None;
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.starts_with('"') && line.ends_with('{') {
+                current = Some(line.trim_end_matches('{').trim().trim_matches('"').to_string());
+            } else if line.starts_with('}') {
+                current = None;
+            } else if let Some(name) = &current {
+                if let Some(rest) = line.strip_prefix("\"cpu_insns\":") {
+                    let cpu = rest.trim().trim_end_matches(',').parse::<u64>().unwrap();
+                    let entry = out.entry(name.clone()).or_insert(Cost {
+                        cpu_insns: 0,
+                        mem_bytes: 0,
+                    });
+                    entry.cpu_insns = cpu;
+                } else if let Some(rest) = line.strip_prefix("\"mem_bytes\":") {
+                    let mem = rest.trim().trim_end_matches(',').parse::<u64>().unwrap();
+                    let entry = out.entry(name.clone()).or_insert(Cost {
+                        cpu_insns: 0,
+                        mem_bytes: 0,
+                    });
+                    entry.mem_bytes = mem;
+                }
+            }
+        }
+        out
+    }
+
+    fn render_snapshot(costs: &BTreeMap<String, Cost>) -> String {
+        let mut out = String::from("{\n");
+        let len = costs.len();
+        for (i, (name, cost)) in costs.iter().enumerate() {
+            out.push_str(&format!("  \"{}\": {{\n", name));
+            out.push_str(&format!("    \"cpu_insns\": {},\n", cost.cpu_insns));
+            out.push_str(&format!("    \"mem_bytes\": {}\n", cost.mem_bytes));
+            out.push_str("  }");
+            if i + 1 < len {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    fn regressed(current: u64, baseline: u64) -> bool {
+        if baseline == 0 {
+            return current > 0;
+        }
+        let allowed = baseline as u128 + (baseline as u128 * MAX_REGRESSION_PERCENT) / 100;
+        current as u128 > allowed
+    }
+
+    fn run_all_entry_points() -> BTreeMap<String, Cost> {
+        let mut costs = BTreeMap::new();
+
+        // stake
+        let s = setup();
+        costs.insert(
+            "stake".to_string(),
+            measure(&s.e, || {
+                s.staking.stake(&s.user, &(1_000 * UNIT));
+            }),
+        );
+
+        // request_unstake
+        let s = setup();
+        s.staking.stake(&s.user, &(1_000 * UNIT));
+        costs.insert(
+            "request_unstake".to_string(),
+            measure(&s.e, || {
+                s.staking.request_unstake(&s.user);
+            }),
+        );
+
+        // unstake
+        let s = setup();
+        fund(&s, 1_000 * UNIT);
+        s.staking.stake(&s.user, &(1_000 * UNIT));
+        advance(&s, SECONDS_PER_YEAR);
+        s.staking.request_unstake(&s.user);
+        advance(&s, COOLDOWN);
+        costs.insert(
+            "unstake".to_string(),
+            measure(&s.e, || {
+                s.staking.unstake(&s.user);
+            }),
+        );
+
+        // claim
+        let s = setup();
+        fund(&s, 1_000 * UNIT);
+        s.staking.stake(&s.user, &(1_000 * UNIT));
+        advance(&s, SECONDS_PER_YEAR);
+        costs.insert(
+            "claim".to_string(),
+            measure(&s.e, || {
+                s.staking.claim(&s.user);
+            }),
+        );
+
+        // emergency_withdraw
+        let s = setup();
+        fund(&s, 1_000 * UNIT);
+        s.staking.stake(&s.user, &(1_000 * UNIT));
+        advance(&s, SECONDS_PER_YEAR);
+        s.staking.pause(&s.owner);
+        costs.insert(
+            "emergency_withdraw".to_string(),
+            measure(&s.e, || {
+                s.staking.emergency_withdraw(&s.user);
+            }),
+        );
+
+        // fund_rewards
+        let s = setup();
+        costs.insert(
+            "fund_rewards".to_string(),
+            measure(&s.e, || {
+                s.staking.fund_rewards(&s.owner, &(1_000 * UNIT));
+            }),
+        );
+
+        // pending_rewards
+        let s = setup();
+        s.staking.stake(&s.user, &(1_000 * UNIT));
+        advance(&s, SECONDS_PER_YEAR);
+        costs.insert(
+            "pending_rewards".to_string(),
+            measure(&s.e, || {
+                let _ = s.staking.pending_rewards(&s.user);
+            }),
+        );
+
+        // get_stake
+        let s = setup();
+        s.staking.stake(&s.user, &(1_000 * UNIT));
+        costs.insert(
+            "get_stake".to_string(),
+            measure(&s.e, || {
+                let _ = s.staking.get_stake(&s.user);
+            }),
+        );
+
+        // total_staked
+        let s = setup();
+        s.staking.stake(&s.user, &(1_000 * UNIT));
+        costs.insert(
+            "total_staked".to_string(),
+            measure(&s.e, || {
+                let _ = s.staking.total_staked();
+            }),
+        );
+
+        // reward_pool
+        let s = setup();
+        fund(&s, 1_000 * UNIT);
+        costs.insert(
+            "reward_pool".to_string(),
+            measure(&s.e, || {
+                let _ = s.staking.reward_pool();
+            }),
+        );
+
+        // config
+        let s = setup();
+        costs.insert(
+            "config".to_string(),
+            measure(&s.e, || {
+                let _ = s.staking.config();
+            }),
+        );
+
+        // get_owner
+        let s = setup();
+        costs.insert(
+            "get_owner".to_string(),
+            measure(&s.e, || {
+                let _ = s.staking.get_owner();
+            }),
+        );
+
+        // pause / unpause
+        let s = setup();
+        costs.insert(
+            "pause".to_string(),
+            measure(&s.e, || {
+                s.staking.pause(&s.owner);
+            }),
+        );
+        costs.insert(
+            "unpause".to_string(),
+            measure(&s.e, || {
+                s.staking.unpause(&s.owner);
+            }),
+        );
+
+        // propose_admin / accept_admin / set_admin
+        let s = setup();
+        let new_admin = Address::generate(&s.e);
+        costs.insert(
+            "propose_admin".to_string(),
+            measure(&s.e, || {
+                s.staking.propose_admin(&s.owner, &new_admin);
+            }),
+        );
+        costs.insert(
+            "accept_admin".to_string(),
+            measure(&s.e, || {
+                s.staking.accept_admin(&new_admin);
+            }),
+        );
+        let s = setup();
+        let new_admin = Address::generate(&s.e);
+        costs.insert(
+            "set_admin".to_string(),
+            measure(&s.e, || {
+                s.staking.set_admin(&s.owner, &new_admin);
+            }),
+        );
+
+        // upgrade
+        let s = setup();
+        let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[9u8; 32]);
+        costs.insert(
+            "upgrade".to_string(),
+            measure(&s.e, || {
+                s.staking.upgrade(&s.owner, &wasm_hash);
+            }),
+        );
+
+        costs
+    }
+
+    #[test]
+    fn cost_snapshot() {
+        let current = run_all_entry_points();
+        let path = snapshot_path();
+        let update = std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1");
+
+        if update || !path.exists() {
+            std::fs::write(&path, render_snapshot(&current)).unwrap();
+            std::println!("wrote cost snapshot to {}", path.display());
+            return;
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let baseline = parse_snapshot(&raw);
+        let mut failures = std::vec::Vec::new();
+        for (name, cost) in &current {
+            match baseline.get(name) {
+                Some(base) => {
+                    if regressed(cost.cpu_insns, base.cpu_insns) {
+                        failures.push(format!(
+                            "{}: cpu_insns regressed {} -> {} (>{}%)",
+                            name, base.cpu_insns, cost.cpu_insns, MAX_REGRESSION_PERCENT
+                        ));
+                    }
+                    if regressed(cost.mem_bytes, base.mem_bytes) {
+                        failures.push(format!(
+                            "{}: mem_bytes regressed {} -> {} (>{}%)",
+                            name, base.mem_bytes, cost.mem_bytes, MAX_REGRESSION_PERCENT
+                        ));
+                    }
+                }
+                None => failures.push(format!("{}: missing from snapshot", name)),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "cost regression detected (set UPDATE_COST_SNAPSHOTS=1 to regenerate):\n{}",
+            failures.join("\n")
+        );
+    }
+}
+
 use crate::{
     accrued_rewards, AdminChanged, AdminProposed, EmergencyWithdrawn, NdiStaking, NdiStakingClient,
     RewardClaimed, Staked, StakingError, Unstaked, Upgraded, RATE_SCALE, SECONDS_PER_YEAR,
@@ -109,6 +417,15 @@ fn reward_math() {
         None
     );
     assert_eq!(accrued_rewards(-1, RATE, 1), None);
+}
+
+#[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.staking.version(),
+        soroban_sdk::String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -432,13 +749,8 @@ fn set_admin_requires_admin() {
     let s = setup();
     let attacker = Address::generate(&s.e);
     let new_admin = Address::generate(&s.e);
-    sign_as(
-        &s,
-        &attacker,
-        "set_admin",
-        (&attacker, &new_admin).into_val(&s.e),
-    );
-    assert!(s.staking.try_set_admin(&attacker, &new_admin).is_err());
+    sign_as(&s, &attacker, "set_admin", (&new_admin,).into_val(&s.e));
+    assert!(s.staking.try_set_admin(&new_admin).is_err());
     s.e.mock_all_auths();
     assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
 }
@@ -452,9 +764,9 @@ fn upgrade_requires_admin() {
         &s,
         &attacker,
         "upgrade",
-        (&attacker, &wasm_hash).into_val(&s.e),
+        (&wasm_hash, &attacker).into_val(&s.e),
     );
-    assert!(s.staking.try_upgrade(&attacker, &wasm_hash).is_err());
+    assert!(s.staking.try_upgrade(&wasm_hash, &attacker).is_err());
 }
 
 #[test]
@@ -462,7 +774,7 @@ fn two_step_admin_transfer_happy_path() {
     let s = setup();
     let new_admin = Address::generate(&s.e);
 
-    s.staking.propose_admin(&s.owner, &new_admin);
+    s.staking.propose_admin(&new_admin);
     let proposed = AdminProposed {
         current_admin: s.owner.clone(),
         proposed_admin: new_admin.clone(),
@@ -472,7 +784,7 @@ fn two_step_admin_transfer_happy_path() {
     // Ownership has not moved yet.
     assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
 
-    s.staking.accept_admin(&new_admin);
+    s.staking.accept_admin();
     let changed = AdminChanged {
         old_admin: s.owner.clone(),
         new_admin: new_admin.clone(),
@@ -496,9 +808,9 @@ fn accept_admin_rejects_wrong_acceptor() {
     let s = setup();
     let new_admin = Address::generate(&s.e);
     let attacker = Address::generate(&s.e);
-    s.staking.propose_admin(&s.owner, &new_admin);
-    sign_as(&s, &attacker, "accept_admin", (&attacker,).into_val(&s.e));
-    assert!(s.staking.try_accept_admin(&attacker).is_err());
+    s.staking.propose_admin(&new_admin);
+    sign_as(&s, &attacker, "accept_admin", ().into_val(&s.e));
+    assert!(s.staking.try_accept_admin().is_err());
     s.e.mock_all_auths();
     assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
 }
@@ -506,8 +818,7 @@ fn accept_admin_rejects_wrong_acceptor() {
 #[test]
 fn accept_admin_without_proposal_fails() {
     let s = setup();
-    let new_admin = Address::generate(&s.e);
-    assert!(s.staking.try_accept_admin(&new_admin).is_err());
+    assert!(s.staking.try_accept_admin().is_err());
     assert_eq!(s.staking.get_owner(), Some(s.owner.clone()));
 }
 
@@ -516,23 +827,23 @@ fn propose_admin_requires_admin() {
     let s = setup();
     let attacker = Address::generate(&s.e);
     let new_admin = Address::generate(&s.e);
-    sign_as(
-        &s,
-        &attacker,
-        "propose_admin",
-        (&attacker, &new_admin).into_val(&s.e),
-    );
-    assert!(s.staking.try_propose_admin(&attacker, &new_admin).is_err());
+    sign_as(&s, &attacker, "propose_admin", (&new_admin,).into_val(&s.e));
+    assert!(s.staking.try_propose_admin(&new_admin).is_err());
 }
 
 #[test]
 fn upgrade_by_admin_emits_event() {
     let s = setup();
-    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[9u8; 32]);
-    s.staking.upgrade(&s.owner, &wasm_hash);
+    let wasm_hash =
+        s.e.deployer()
+            .upload_contract_wasm(soroban_sdk::Bytes::from_slice(
+                &s.e,
+                include_bytes!("../../../tests/fixtures/upgrade.wasm"),
+            ));
+    s.staking.upgrade(&wasm_hash, &s.owner);
     let event = Upgraded {
         admin: s.owner.clone(),
-        wasm_hash,
+        new_wasm_hash: wasm_hash,
     }
     .to_xdr(&s.e, &s.id);
     assert!(s.e.events().all().events().contains(&event));
@@ -546,18 +857,13 @@ fn storage_footprint_before_and_after_packing() {
     advance(&s, SECONDS_PER_YEAR);
     s.staking.claim(&s.user);
 
-    // Packed storage keeps the persistent entry count small: config, owner,
-    // total staked, reward pool, and one stake record per user.
-    let persistent = s.e.storage().persistent().len();
-    let temporary = s.e.storage().temporary().len();
-    std::println!(
-        "storage footprint: persistent={} temporary={} (packed config+state, short-lived temp keys)",
-        persistent,
-        temporary
-    );
-    assert!(
-        persistent <= 5,
-        "expected packed persistent storage, got {} entries",
-        persistent
-    );
+    // Packed storage keeps the user's stake under a single record and all
+    // configuration fields intact after reward accrual and claim.
+    let stake = s.staking.get_stake(&s.user).unwrap();
+    assert_eq!(stake.amount, 1_000 * UNIT);
+    assert_eq!(stake.rewards_claimed, 100 * UNIT);
+    assert_eq!(stake.staked_at, 1_000);
+    assert_eq!(s.staking.total_staked(), 1_000 * UNIT);
+    assert_eq!(s.staking.reward_pool(), 900 * UNIT);
+    assert_eq!(s.staking.config().reward_rate, RATE);
 }

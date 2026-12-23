@@ -116,7 +116,7 @@ pub struct EmergencyWithdrawn {
 pub struct AdminProposed {
     #[topic]
     pub current_admin: Address,
-    pub pending_admin: Address,
+    pub proposed_admin: Address,
 }
 
 /// Emitted when the contract admin/owner changes.
@@ -124,7 +124,7 @@ pub struct AdminProposed {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminChanged {
     #[topic]
-    pub old_admin: Option<Address>,
+    pub old_admin: Address,
     pub new_admin: Address,
 }
 
@@ -149,6 +149,16 @@ fn extend_instance(e: &Env) {
     e.storage()
         .instance()
         .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
+fn replace_owner(e: &Env, new_owner: &Address) {
+    e.storage()
+        .instance()
+        .remove(&ownable::OwnableStorageKey::Owner);
+    e.storage()
+        .instance()
+        .remove(&ownable::OwnableStorageKey::PendingOwner);
+    ownable::set_owner(e, new_owner);
 }
 
 fn fail(e: &Env, err: LendingError) -> ! {
@@ -209,6 +219,16 @@ fn accrue(e: &Env) -> Result<DebtState, LendingError> {
     config.debt = debt.clone();
     write_config(e, &config);
     Ok(debt)
+}
+
+/// Capitalises pending interest and returns both the updated debt and the full config.
+/// This avoids a second config read in entry points that need both.
+fn accrue_with_config(e: &Env) -> Result<(DebtState, Config), LendingError> {
+    let debt = debt_with_interest(e)?;
+    let mut config = read_config(e);
+    config.debt = debt.clone();
+    write_config(e, &config);
+    Ok((debt, config))
 }
 
 /// Asset tokens currently held by the vault (not lent out).
@@ -341,7 +361,8 @@ impl NdiLending {
         if amount <= 0 {
             return Err(LendingError::InvalidAmount);
         }
-        let mut debt = accrue(e)?;
+        // Read config once: accrue_with_config returns both debt and config
+        let (mut debt, mut config) = accrue_with_config(e)?;
         if amount > idle_assets(e) {
             return Err(LendingError::InsufficientLiquidity);
         }
@@ -349,7 +370,6 @@ impl NdiLending {
             .amount
             .checked_add(amount)
             .ok_or(LendingError::MathOverflow)?;
-        let mut config = read_config(e);
         config.debt = debt.clone();
         write_config(e, &config);
 
@@ -376,13 +396,13 @@ impl NdiLending {
         if amount <= 0 {
             return Err(LendingError::InvalidAmount);
         }
-        let mut debt = accrue(e)?;
+        // Read config once: accrue_with_config returns both debt and config
+        let (mut debt, mut config) = accrue_with_config(e)?;
         if debt.amount == 0 {
             return Err(LendingError::NoDebt);
         }
         let paid = amount.min(debt.amount);
         debt.amount -= paid;
-        let mut config = read_config(e);
         config.debt = debt.clone();
         write_config(e, &config);
 
@@ -516,16 +536,21 @@ impl NdiLending {
         read_pending_admin(e)
     }
 
+    /// Returns the crate version this contract was built from.
+    pub fn version(e: &Env) -> String {
+        env!("CARGO_PKG_VERSION").into()
+    }
+
     /// First step of a two-step admin transfer. Current owner only.
     #[only_owner]
     pub fn propose_admin(e: &Env, new_admin: Address) {
-        let current_admin = ownable::get_owner(e);
+        let current_admin = ownable::get_owner(e).expect("owner not set");
         e.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         AdminProposed {
             current_admin,
-            pending_admin: new_admin,
+            proposed_admin: new_admin,
         }
         .publish(e);
         extend_instance(e);
@@ -533,46 +558,30 @@ impl NdiLending {
 
     /// Second step of a two-step admin transfer. Only the pending admin may
     /// accept, and must authorise the call.
-    pub fn accept_admin(e: &Env) {
-        let pending =
-            read_pending_admin(e).unwrap_or_else(|| fail(e, LendingError::NoPendingAdmin));
+    pub fn accept_admin(e: &Env) -> Result<(), LendingError> {
+        let pending = read_pending_admin(e).ok_or(LendingError::NoPendingAdmin)?;
         pending.require_auth();
-        let old_admin = ownable::get_owner(e);
-        ownable::set_owner(e, &pending);
+        let old_admin = ownable::get_owner(e).expect("owner not set");
+        replace_owner(e, &pending);
         e.storage().instance().remove(&DataKey::PendingAdmin);
         AdminChanged {
-            old_admin: Some(old_admin),
+            old_admin,
             new_admin: pending,
         }
         .publish(e);
         extend_instance(e);
+        Ok(())
     }
 
-    /// Directly sets the admin/owner. Owner only, with explicit auth check.
+    /// Directly sets the admin/owner. Owner only. Emits `AdminChanged`.
     #[only_owner]
     pub fn set_admin(e: &Env, new_admin: Address) {
-        let current_admin = ownable::get_owner(e);
-        current_admin.require_auth();
-        ownable::set_owner(e, &new_admin);
+        let current_admin = ownable::get_owner(e).expect("owner not set");
+        replace_owner(e, &new_admin);
         e.storage().instance().remove(&DataKey::PendingAdmin);
         AdminChanged {
-            old_admin: Some(current_admin),
+            old_admin: current_admin,
             new_admin,
-        }
-        .publish(e);
-        extend_instance(e);
-    }
-
-    /// Transfers ownership directly. Owner only, with explicit auth check.
-    #[only_owner]
-    pub fn transfer_ownership(e: &Env, new_owner: Address) {
-        let current_admin = ownable::get_owner(e);
-        current_admin.require_auth();
-        ownable::set_owner(e, &new_owner);
-        e.storage().instance().remove(&DataKey::PendingAdmin);
-        AdminChanged {
-            old_admin: Some(current_admin),
-            new_admin: new_owner,
         }
         .publish(e);
         extend_instance(e);
@@ -780,8 +789,10 @@ impl Upgradeable for NdiLending {
     /// Owner only, with explicit auth check.
     #[only_owner]
     fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, operator: Address) {
-        let admin = ownable::get_owner(e);
-        admin.require_auth();
+        let admin = ownable::get_owner(e).expect("owner not set");
+        if operator != admin {
+            fail(e, LendingError::Unauthorized);
+        }
         upgradeable::upgrade(e, &new_wasm_hash);
         Upgraded {
             admin,
@@ -789,5 +800,47 @@ impl Upgradeable for NdiLending {
         }
         .publish(e);
         extend_instance(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::LendingError;
+
+    #[test]
+    fn version_returns_crate_version() {
+        let env = Env::default();
+        let version = NdiLending::version(&env);
+        assert_eq!(version, String::from_str(&env, env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn error_codes_are_unique_and_in_range() {
+        // Documented scheme: lending error codes live in 1..=99.
+        let codes = [
+            LendingError::InvalidCap as u32,
+            LendingError::InvalidRate as u32,
+            LendingError::InvalidAmount as u32,
+            LendingError::NoBorrower as u32,
+            LendingError::InsufficientLiquidity as u32,
+            LendingError::MathOverflow as u32,
+            LendingError::NoDebt as u32,
+            LendingError::DebtOutstanding as u32,
+            LendingError::DepositCapExceeded as u32,
+            LendingError::ZeroShares as u32,
+            LendingError::InsufficientShares as u32,
+            LendingError::ZeroAssets as u32,
+            LendingError::NoPendingAdmin as u32,
+        ];
+        for (i, code) in codes.iter().enumerate() {
+            assert!(
+                (1..=99).contains(code),
+                "error code {code} is outside the documented 1..=99 range"
+            );
+            for other in &codes[i + 1..] {
+                assert_ne!(code, other, "duplicate error code {code}");
+            }
+        }
     }
 }

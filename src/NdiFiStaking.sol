@@ -62,6 +62,19 @@ contract NdiStaking is Ownable, ReentrancyGuard {
     /// @notice Total amount of stake tokens currently staked.
     uint256 public totalStaked;
 
+    /// @notice Address that has been proposed as the next owner and must accept the role.
+    address public pendingOwner;
+
+    /// @notice Emitted when a new owner is proposed.
+    /// @param previousOwner Current owner proposing the transfer.
+    /// @param newOwner Address proposed as the next owner.
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+
+    /// @notice Emitted when ownership is transferred to a new owner.
+    /// @param previousOwner Previous owner.
+    /// @param newOwner New owner.
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
     /// @notice Emitted when an account stakes tokens.
     /// @param user Account that staked.
     /// @param amount Amount of tokens staked.
@@ -230,5 +243,37 @@ contract NdiStaking is Ownable, ReentrancyGuard {
         require(profit > 0, "No profits");
         vault.withdraw(profit, to, address(this));
         emit ProfitsSkimmed(to, profit);
+    }
+
+    /// @notice Proposes a new owner that must accept ownership in a second step.
+    /// @dev Only callable by the owner.
+    /// @param newOwner Address proposed as the next owner.
+    function proposeOwner(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "Zero address");
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner(), newOwner);
+    }
+
+    /// @notice Accepts a pending ownership transfer.
+    /// @dev Only callable by the pending owner.
+    function acceptOwner() external {
+        require(msg.sender == pendingOwner, "Not pending owner");
+        address previousOwner = owner();
+        pendingOwner = address(0);
+        _transferOwnership(msg.sender);
+        emit OwnershipTransferred(previousOwner, msg.sender);
+    }
+
+    /// @notice Revokes a pending ownership proposal.
+    /// @dev Only callable by the owner.
+    function revokePendingOwner() external onlyOwner {
+        pendingOwner = address(0);
+    }
+
+    /// @notice Renounces ownership and clears any pending ownership proposal.
+    /// @dev Only callable by the owner.
+    function renounceOwnership() public override onlyOwner {
+        pendingOwner = address(0);
+        super.renounceOwnership();
     }
 }
