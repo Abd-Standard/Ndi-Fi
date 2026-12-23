@@ -470,6 +470,7 @@ mod error_code_tests {
         TokenError::CannotRecoverSelf,
         TokenError::ExceedsMaxSupply,
         TokenError::MathOverflow,
+        TokenError::Unauthorized,
     ];
 
     #[test]

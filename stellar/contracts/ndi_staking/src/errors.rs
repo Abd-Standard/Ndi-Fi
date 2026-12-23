@@ -32,4 +32,10 @@ pub enum StakingError {
     InvalidConfig = 10,
     /// Arithmetic overflow.
     MathOverflow = 11,
+    /// Operator is not the current owner.
+    Unauthorized = 12,
+    /// Contract is in an invalid state for this operation.
+    InvalidState = 13,
+    /// No pending admin proposal exists.
+    NoPendingAdmin = 14,
 }

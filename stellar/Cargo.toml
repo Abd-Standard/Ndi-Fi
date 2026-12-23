@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["contracts/*", "tests"]
+members = [
+    "contracts/ndi_token",
+    "contracts/ndi_lending",
+    "contracts/ndi_staking",
+    "contracts/ndi_token_v2",
+    "contracts/ndi_lending_v2",
+    "contracts/ndi_staking_v2",
+    "tests",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +29,9 @@ stellar-macros = "=0.8.0"
 ndi-token = { path = "contracts/ndi_token" }
 ndi-lending = { path = "contracts/ndi_lending" }
 ndi-staking = { path = "contracts/ndi_staking" }
+ndi-token-v2 = { path = "contracts/ndi_token_v2" }
+ndi-lending-v2 = { path = "contracts/ndi_lending_v2" }
+ndi-staking-v2 = { path = "contracts/ndi_staking_v2" }
 
 # Deterministic release profile used for all ndi_* wasm artifacts.
 # - opt-level = "z": size-optimized codegen

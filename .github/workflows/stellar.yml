@@ -16,6 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  STELLAR_CLI_VERSION: "28.1.0"
 
 defaults:
   run:
@@ -82,15 +83,17 @@ jobs:
       - name: stellar contract build
         run: |
           stellar --version
-          docker run --rm --name stellar-build \
+          # Remove any leftover container from a previous run before creating a new one.
+          docker rm -f stellar-build 2>/dev/null || true
+          docker run --name stellar-build \
             -v "$PWD:/app/stellar" \
             -w /app/stellar \
             ndi-fi-stellar \
             stellar contract build --locked
+          mkdir -p target/wasm32v1-none/release
           for c in ndi_token ndi_lending ndi_staking; do
             docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" target/wasm32v1-none/release/
           done
-
           docker rm stellar-build
 
       - name: Verify reproducible .wasm digests

@@ -677,7 +677,7 @@ mod version_and_error_tests {
 
     #[test]
     fn error_codes_are_unique_and_in_range() {
-        let codes: [u32; 13] = [
+        let codes: [u32; 14] = [
             StakingError::InvalidConfig as u32,
             StakingError::InvalidAmount as u32,
             StakingError::StakeOutOfRange as u32,
@@ -691,6 +691,7 @@ mod version_and_error_tests {
             StakingError::MathOverflow as u32,
             StakingError::Unauthorized as u32,
             StakingError::InvalidState as u32,
+            StakingError::NoPendingAdmin as u32,
         ];
         for (i, code) in codes.iter().enumerate() {
             assert!(

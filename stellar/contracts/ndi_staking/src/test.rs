@@ -241,13 +241,13 @@ mod cost_snapshots {
         costs.insert(
             "propose_admin".to_string(),
             measure(&s.e, || {
-                s.staking.propose_admin(&s.owner, &new_admin);
+                s.staking.propose_admin(&new_admin);
             }),
         );
         costs.insert(
             "accept_admin".to_string(),
             measure(&s.e, || {
-                s.staking.accept_admin(&new_admin);
+                s.staking.accept_admin();
             }),
         );
         let s = setup();
@@ -255,7 +255,7 @@ mod cost_snapshots {
         costs.insert(
             "set_admin".to_string(),
             measure(&s.e, || {
-                s.staking.set_admin(&s.owner, &new_admin);
+                s.staking.set_admin(&new_admin);
             }),
         );
 
@@ -265,7 +265,7 @@ mod cost_snapshots {
         costs.insert(
             "upgrade".to_string(),
             measure(&s.e, || {
-                s.staking.upgrade(&s.owner, &wasm_hash);
+                s.staking.upgrade(&wasm_hash, &s.owner);
             }),
         );
 

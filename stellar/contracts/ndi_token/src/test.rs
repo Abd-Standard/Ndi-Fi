@@ -724,9 +724,9 @@ mod cost_snapshot {
             measure(|_| {
                 let e = Env::default();
                 e.mock_all_auths();
-                let (_, _, token) = fresh_setup(&e);
+                let (owner, _, token) = fresh_setup(&e);
                 let wasm_hash = soroban_sdk::BytesN::from_array(&e, &[7u8; 32]);
-                token.upgrade(&wasm_hash);
+                token.upgrade(&wasm_hash, &owner);
             }),
         );
 
