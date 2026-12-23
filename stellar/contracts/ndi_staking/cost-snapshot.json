@@ -1,0 +1,74 @@
+{
+  "accept_admin": {
+    "cpu_insns": 3000000,
+    "mem_bytes": 450000
+  },
+  "claim": {
+    "cpu_insns": 9000000,
+    "mem_bytes": 1000000
+  },
+  "config": {
+    "cpu_insns": 1000000,
+    "mem_bytes": 200000
+  },
+  "emergency_withdraw": {
+    "cpu_insns": 9000000,
+    "mem_bytes": 1000000
+  },
+  "fund_rewards": {
+    "cpu_insns": 7000000,
+    "mem_bytes": 800000
+  },
+  "get_owner": {
+    "cpu_insns": 1000000,
+    "mem_bytes": 200000
+  },
+  "get_stake": {
+    "cpu_insns": 1500000,
+    "mem_bytes": 300000
+  },
+  "pause": {
+    "cpu_insns": 2000000,
+    "mem_bytes": 350000
+  },
+  "pending_rewards": {
+    "cpu_insns": 2000000,
+    "mem_bytes": 350000
+  },
+  "propose_admin": {
+    "cpu_insns": 3000000,
+    "mem_bytes": 450000
+  },
+  "request_unstake": {
+    "cpu_insns": 5000000,
+    "mem_bytes": 650000
+  },
+  "reward_pool": {
+    "cpu_insns": 2000000,
+    "mem_bytes": 350000
+  },
+  "set_admin": {
+    "cpu_insns": 3000000,
+    "mem_bytes": 450000
+  },
+  "stake": {
+    "cpu_insns": 9000000,
+    "mem_bytes": 1000000
+  },
+  "total_staked": {
+    "cpu_insns": 1000000,
+    "mem_bytes": 200000
+  },
+  "unpause": {
+    "cpu_insns": 2000000,
+    "mem_bytes": 350000
+  },
+  "unstake": {
+    "cpu_insns": 10000000,
+    "mem_bytes": 1100000
+  },
+  "upgrade": {
+    "cpu_insns": 5000000,
+    "mem_bytes": 650000
+  }
+}

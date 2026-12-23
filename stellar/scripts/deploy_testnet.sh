@@ -63,7 +63,6 @@
 #       "ndi_staking": "<64 hex chars>"
 #     }
 #   }
-=======
 
 set -euo pipefail
 
@@ -251,7 +250,6 @@ EXISTING_STAKING="$(read_existing_contract ndi_staking)"
 if [[ -n "${EXISTING_TOKEN}${EXISTING_LENDING}${EXISTING_STAKING}" ]]; then
   log "Found existing deployment in ${OUT_FILE}; will skip already-deployed contracts"
 fi
-=======
 
 deploy() {
   local wasm="$1"

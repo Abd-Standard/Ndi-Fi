@@ -1,0 +1,10 @@
+{
+  "lending_deposit_borrow_repay_withdraw": {
+    "cpu_instructions": 55000000,
+    "memory_bytes": 5000000
+  },
+  "staking_stake_claim_unstake": {
+    "cpu_instructions": 55000000,
+    "memory_bytes": 5000000
+  }
+}
