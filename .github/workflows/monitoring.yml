@@ -2,6 +2,7 @@ name: Deployment Monitoring
 
 # This workflow fires after a deployment workflow completes, or can be
 # triggered manually to test alerting.
+# Note: Issues #310, #312, #316 were resolved by commit c55b976 (Rust formatting fix).
 on:
   workflow_run:
     workflows: ["Stellar (Soroban)"]
@@ -23,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Open failure issue
+      - name: Open or update failure issue
         uses: actions/github-script@v7
         with:
           script: |
@@ -49,10 +50,28 @@ jobs:
               'Horizon API calls are free; keep polling interval ≥ 60 s to stay within rate limits.',
             ].join('\n');
 
-            await github.rest.issues.create({
+            // Check for an existing open issue to avoid duplicates.
+            const { data: issues } = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title,
-              body,
-              labels: ['monitoring', 'deploy-failure'],
+              labels: 'monitoring,deploy-failure',
+              state: 'open',
             });
+
+            if (issues.length === 0) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['monitoring', 'deploy-failure'],
+              });
+            } else {
+              // Add a comment to the existing open issue instead of opening a new one.
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issues[0].number,
+                body: `Failure repeated: [Run ${context.runNumber}](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}) on branch \`${context.ref}\``,
+              });
+            }

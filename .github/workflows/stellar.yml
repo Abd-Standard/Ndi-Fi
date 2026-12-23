@@ -17,6 +17,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: "28.1.0"
+  STELLAR_CLI_VERSION: "22.0.0"
 
 defaults:
   run:
@@ -55,7 +56,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build Docker image
-        run: docker build -f Dockerfile.stellar -t ndi-fi-stellar .
+        run: docker build -f ../Dockerfile.stellar -t ndi-fi-stellar ..
 
 
       - name: cargo fmt --check
@@ -92,7 +93,8 @@ jobs:
             stellar contract build --locked
           mkdir -p target/wasm32v1-none/release
           for c in ndi_token ndi_lending ndi_staking; do
-            docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" target/wasm32v1-none/release/
+            docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" \
+              target/wasm32v1-none/release/
           done
           docker rm stellar-build
 
