@@ -6,6 +6,7 @@ import "lib/openzeppelin-contracts/contracts/token/ERC20/extensions/ERC20Burnabl
 import "lib/openzeppelin-contracts/contracts/token/ERC20/extensions/ERC20Pausable.sol";
 import "lib/openzeppelin-contracts/contracts/access/AccessControl.sol";
 import "lib/openzeppelin-contracts/contracts/token/ERC20/extensions/ERC20Permit.sol";
+import "lib/openzeppelin-contracts/contracts/token/ERC20/utils/SafeERC20.sol";
 import "lib/openzeppelin-contracts/contracts/utils/ReentrancyGuard.sol";
 
 /**
@@ -15,6 +16,8 @@ import "lib/openzeppelin-contracts/contracts/utils/ReentrancyGuard.sol";
  * EIP-2612 gasless approvals, reentrancy protection, reward distribution and staking integration.
  */
 contract NdiPoint is ERC20, ERC20Burnable, ERC20Pausable, AccessControl, ERC20Permit, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
     // Role definitions
     /// @notice Role that may pause and unpause token transfers.
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
@@ -171,11 +174,15 @@ contract NdiPoint is ERC20, ERC20Burnable, ERC20Pausable, AccessControl, ERC20Pe
      * @param to The address to send the recovered tokens to
      * @param amount The amount of tokens to recover
      */
-    function recoverTokens(address tokenAddress, address to, uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) {
+    function recoverTokens(address tokenAddress, address to, uint256 amount)
+        external
+        onlyRole(DEFAULT_ADMIN_ROLE)
+        nonReentrant
+    {
         require(tokenAddress != address(this), "NdiPoint: cannot recover own tokens");
         require(to != address(0), "NdiPoint: cannot recover to zero address");
 
-        IERC20(tokenAddress).transfer(to, amount);
+        IERC20(tokenAddress).safeTransfer(to, amount);
         emit TokensRecovered(tokenAddress, to, amount);
     }
 
@@ -192,7 +199,12 @@ contract NdiPoint is ERC20, ERC20Burnable, ERC20Pausable, AccessControl, ERC20Pe
      * @return The number of tokens that can still be minted
      */
     function remainingSupply() public view returns (uint256) {
-        return MAX_SUPPLY - totalSupply();
+        uint256 supply = totalSupply();
+        // slither-disable-next-line incorrect-equality
+        if (supply >= MAX_SUPPLY) {
+            return 0;
+        }
+        return MAX_SUPPLY - supply;
     }
 
     /**
@@ -207,6 +219,7 @@ contract NdiPoint is ERC20, ERC20Burnable, ERC20Pausable, AccessControl, ERC20Pe
     // The following functions are overrides required by Solidity
 
     function _update(address from, address to, uint256 value) internal override(ERC20, ERC20Pausable) {
+        // slither-disable-next-line unchecked-transfer
         super._update(from, to, value);
     }
 }

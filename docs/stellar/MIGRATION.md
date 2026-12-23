@@ -57,6 +57,7 @@ The maintainers chose this mapping for the Stellar version:
 | `permit`, `nonces`, `DOMAIN_SEPARATOR` (EIP-2612) | — | Not needed: Soroban authorisation lets users sign for `approve`/`transfer` directly. |
 | `grantRole`, `revokeRole`, `hasRole`, … | `get_owner`, `transfer_ownership`, `accept_ownership`, `renounce_ownership` | Roles replaced by OZ `Ownable` (two-step transfer). |
 | — | `upgrade(new_wasm_hash, operator)` | OZ `Upgradeable`, owner only. |
+| — | `set_admin(new_admin, operator)` | New: owner-only admin change (see §8). |
 
 ### NdiFiVault → `ndi_lending`
 
@@ -83,6 +84,7 @@ The maintainers chose this mapping for the Stellar version:
 | `getAvailableLiquidity()` | `available_liquidity` | |
 | — | `total_debt`, `interest_rate`, `set_interest_rate(rate)`, `utilization` | New fixed-rate model. |
 | — | `get_owner`, `transfer_ownership`, `accept_ownership`, `renounce_ownership`, `upgrade` | OZ `Ownable` / `Upgradeable`. |
+| — | `set_admin(new_admin, operator)` | New: owner-only admin change (see §8). |
 
 ### NdiStaking (`NdiFiStaking.sol`) → `ndi_staking`
 
@@ -102,6 +104,7 @@ The maintainers chose this mapping for the Stellar version:
 | `getProfits()`, `skimProfits(to)` | — | Dropped with the vault routing. |
 | `minDuration` | — | Dropped: never enforced in Solidity. |
 | — | `pause`, `unpause`, `paused`, `get_owner`, `transfer_ownership`, `accept_ownership`, `renounce_ownership`, `upgrade` | OZ modules. |
+| — | `set_admin(new_admin, operator)` | New: owner-only admin change (see §8). |
 
 ### NdiFiLending → not ported
 
@@ -265,3 +268,83 @@ The Stellar port defers oracle integration to a dedicated design phase
 (see `WAVE_ISSUES.md` issue 13 and `docs/stellar/ORACLE_DESIGN.md` when
 created). The planned oracle is **Reflector** (SEP-40), which provides
 asset-price feeds natively on Stellar.
+
+## 8. Upgrade and admin policy
+
+Every Soroban contract in `stellar/contracts/` (`ndi_token`, `ndi_lending`,
+`ndi_staking`) exposes the same admin surface. All admin entry points are
+**owner-only**: the caller must be the current owner and must authorise the
+invocation (`operator.require_auth()`), otherwise the call traps with
+`Unauthorized`.
+
+### 8.1 Two-step admin transfer
+
+Admin rights are never moved in a single call. The flow is:
+
+1. **Propose** — the current owner calls `propose_admin(new_admin, operator)`.
+   The proposed address is stored as the *pending admin*; ownership does not
+   change yet. Emits `AdminProposed { admin: new_admin }`.
+2. **Accept** — the proposed address calls `accept_admin(new_admin)` (it must
+   authorise the call itself). Only the pending admin can accept; any other
+   caller traps. On success the pending admin becomes the owner, the pending
+   slot is cleared, and `AdminChanged { admin: new_admin }` is emitted.
+
+This mirrors OZ `Ownable`'s two-step `transfer_ownership` /
+`accept_ownership` and prevents handing control to a mistyped or
+uncontrolled address. A proposal can be overwritten by a later
+`propose_admin` from the current owner, and the owner can always keep
+control until the proposed admin accepts.
+
+### 8.2 `set_admin` and `upgrade` restrictions
+
+- `set_admin(new_admin, operator)` is owner-only and is the low-level setter
+  used by the two-step flow; it must never be callable by a non-owner.
+- `upgrade(new_wasm_hash, operator)` is owner-only. It replaces the contract's
+  WASM in place (same contract address, storage preserved) and emits
+  `Upgraded { wasm_hash }`.
+- Both functions are covered by tests that assert a non-owner call traps and
+  that the owner call succeeds and emits the expected event.
+
+### 8.3 Events
+
+| Event | Emitted by | Payload |
+|---|---|---|
+| `AdminProposed` | `propose_admin` | `admin` (the proposed address) |
+| `AdminChanged` | `accept_admin` / `set_admin` | `admin` (the new owner) |
+| `Upgraded` | `upgrade` | `wasm_hash` (the new WASM hash) |
+
+Indexers and monitoring should watch these events to track admin changes and
+deployments.
+
+### 8.4 Storage compatibility requirements
+
+Soroban upgrades keep the existing contract storage, so a new WASM must be
+**storage-compatible** with the data already on chain:
+
+- Do not remove, rename or change the type of existing storage keys/fields.
+- New fields must be additive and must tolerate being absent in existing
+  entries (use `Option<T>` or a default when reading).
+- Do not change the meaning of an existing key (e.g. reusing a key for a
+  different value).
+- Keep `DataKey` enum variants stable; appending new variants is safe, but
+  reordering or deleting them is not.
+- Any change to constructor/`__constructor` arguments does not affect already
+  deployed instances — initialisation state lives in storage.
+
+### 8.5 Migration procedure for incompatible storage changes
+
+When a change cannot be made storage-compatible:
+
+1. Deploy the new contract version as a **new contract instance** (new
+   address) with the new constructor arguments.
+2. Migrate state off-chain or via a one-off migration contract that reads the
+   old instance and writes to the new one (balances, stakes, debt, config).
+3. Point integrators and the frontend at the new contract address; update
+   `deployments/` records.
+4. Optionally pause the old contract and transfer any remaining assets out
+   using the owner-only emergency functions before retiring it.
+5. Record the migration in this document and in the release notes.
+
+For compatible changes, the procedure is simply: build the new WASM, call
+`upgrade(new_wasm_hash, operator)` from the owner account, and verify the
+`Upgraded` event and post-upgrade state.

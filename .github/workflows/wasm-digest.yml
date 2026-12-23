@@ -32,6 +32,8 @@ jobs:
         run: |
           rustup toolchain install
           rustc --version
+          cargo --version
+          stellar --version || true
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -52,30 +54,42 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build contracts
-        run: stellar contract build
+        run: stellar contract build --locked
 
       - name: Compute sha256 digests
         id: digests
         run: |
           DIGEST_FILE="../deployments/wasm-digests.txt"
+          NEW_DIGEST_FILE="${DIGEST_FILE}.new"
           mkdir -p ../deployments
-          > "$DIGEST_FILE"
+          > "$NEW_DIGEST_FILE"
           for c in ndi_token ndi_lending ndi_staking; do
             WASM="target/wasm32v1-none/release/${c}.wasm"
+            if [ ! -f "$WASM" ]; then
+              echo "::error::Missing wasm artifact: $WASM"
+              exit 1
+            fi
             DIGEST=$(sha256sum "$WASM" | awk '{print $1}')
-            echo "${c}: ${DIGEST}" | tee -a "$DIGEST_FILE"
+            echo "${c}: ${DIGEST}" | tee -a "$NEW_DIGEST_FILE"
           done
           echo "digest_file=$DIGEST_FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Compare against previously published digests
+      - name: Compare against recorded digests
         run: |
           DIGEST_FILE="../deployments/wasm-digests.txt"
-          PREV_FILE="../deployments/wasm-digests-prev.txt"
-          if [ -f "$PREV_FILE" ]; then
-            echo "=== Digest comparison ==="
-            diff "$PREV_FILE" "$DIGEST_FILE" && echo "No changes." || echo "Digests changed (see diff above)."
+          if [ ! -f "$DIGEST_FILE" ]; then
+            echo "No recorded digest file found; this is the first run."
+            exit 0
+          fi
+          echo "=== Digest comparison ==="
+          if diff -u "$DIGEST_FILE" "$DIGEST_FILE.new" 2>/dev/null; then
+            echo "Digests match recorded values."
           else
-            echo "No previous digest file found; this is the first run."
+            echo "Digests differ from recorded values (see diff above)."
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo "::error::Reproducible build check failed: wasm digests differ from deployments/wasm-digests.txt"
+              exit 1
+            fi
           fi
 
       - name: Upload wasm artifacts
@@ -92,6 +106,7 @@ jobs:
         run: |
           cd ..
           cp deployments/wasm-digests.txt deployments/wasm-digests-prev.txt
+          mv deployments/wasm-digests.txt.new deployments/wasm-digests.txt
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add deployments/wasm-digests.txt deployments/wasm-digests-prev.txt

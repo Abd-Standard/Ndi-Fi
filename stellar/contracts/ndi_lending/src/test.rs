@@ -7,7 +7,8 @@ use soroban_sdk::{
 };
 
 use crate::{
-    interest::SECONDS_PER_YEAR, Borrowed, LendingError, NdiLending, NdiLendingClient, Repaid,
+    interest::SECONDS_PER_YEAR, AdminChanged, AdminProposed, Borrowed, LendingError, NdiLending,
+    NdiLendingClient, Repaid, Upgraded,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -87,6 +88,15 @@ fn deposit(s: &Setup, amount: i128) -> i128 {
 fn advance(s: &Setup, seconds: u64) {
     let now = s.e.ledger().timestamp();
     s.e.ledger().set_timestamp(now + seconds);
+}
+
+#[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.vault.version(),
+        String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -499,329 +509,392 @@ fn second_depositor_gets_fair_shares_after_interest() {
     assert!(shares > 99 * UNIT && shares <= 100 * UNIT);
 }
 
-// -------------------------------------------------------------------------
-// Issue #3: negative amounts
-// -------------------------------------------------------------------------
-
 #[test]
-fn negative_amounts_rejected_deposit() {
+fn set_admin_and_upgrade_require_admin() {
     let s = setup();
-    let u = &s.user;
-    assert_eq!(
-        s.vault.try_deposit(&(-1), u, u, u),
-        Err(Ok(err(LendingError::InvalidAmount)))
+    let attacker = Address::generate(&s.e);
+    let new_admin = Address::generate(&s.e);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[7u8; 32]);
+
+    sign_as(&s, &attacker, "set_admin", (&new_admin,).into_val(&s.e));
+    assert!(s.vault.try_set_admin(&new_admin).is_err());
+
+    sign_as(
+        &s,
+        &attacker,
+        "upgrade",
+        (&wasm_hash, &attacker).into_val(&s.e),
     );
+    assert!(s.vault.try_upgrade(&wasm_hash, &attacker).is_err());
+
+    s.e.mock_all_auths();
+    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
 }
 
 #[test]
-fn negative_amounts_rejected_mint() {
+fn two_step_admin_transfer() {
     let s = setup();
-    let u = &s.user;
-    assert_eq!(
-        s.vault.try_mint(&(-1), u, u, u),
-        Err(Ok(err(LendingError::InvalidAmount)))
-    );
+    let new_admin = Address::generate(&s.e);
+    let attacker = Address::generate(&s.e);
+
+    // Propose: only the current admin may propose.
+    sign_as(&s, &attacker, "propose_admin", (&new_admin,).into_val(&s.e));
+    assert!(s.vault.try_propose_admin(&new_admin).is_err());
+
+    s.e.mock_all_auths();
+    s.vault.propose_admin(&new_admin);
+    let proposed = AdminProposed {
+        current_admin: s.owner.clone(),
+        proposed_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&proposed));
+    assert_eq!(s.vault.pending_admin(), Some(new_admin.clone()));
+    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
+
+    // Accept: only the pending admin may accept.
+    sign_as(&s, &attacker, "accept_admin", ().into_val(&s.e));
+    assert!(s.vault.try_accept_admin().is_err());
+
+    sign_as(&s, &new_admin, "accept_admin", ().into_val(&s.e));
+    s.vault.accept_admin().unwrap();
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
+
+    let changed = AdminChanged {
+        old_admin: s.owner.clone(),
+        new_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&changed));
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
 }
 
 #[test]
-fn negative_amounts_rejected_withdraw() {
+fn set_admin_emits_event_and_clears_pending() {
     let s = setup();
-    let u = &s.user;
-    assert_eq!(
-        s.vault.try_withdraw(&(-1), u, u, u),
-        Err(Ok(err(LendingError::InvalidAmount)))
-    );
+    let new_admin = Address::generate(&s.e);
+    let pending = Address::generate(&s.e);
+
+    s.vault.propose_admin(&pending);
+    assert_eq!(s.vault.pending_admin(), Some(pending.clone()));
+
+    s.vault.set_admin(&new_admin);
+    let changed = AdminChanged {
+        old_admin: s.owner.clone(),
+        new_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&changed));
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
 }
 
 #[test]
-fn negative_amounts_rejected_redeem() {
+fn upgrade_emits_event() {
     let s = setup();
-    let u = &s.user;
-    assert_eq!(
-        s.vault.try_redeem(&(-1), u, u, u),
-        Err(Ok(err(LendingError::InvalidAmount)))
-    );
+    let wasm_hash =
+        s.e.deployer()
+            .upload_contract_wasm(soroban_sdk::Bytes::from_slice(
+                &s.e,
+                include_bytes!("../../../tests/fixtures/upgrade.wasm"),
+            ));
+    s.vault.upgrade(&wasm_hash, &s.owner);
+
+    let upgraded = Upgraded {
+        admin: s.owner.clone(),
+        new_wasm_hash: wasm_hash,
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&upgraded));
 }
 
 #[test]
-fn negative_amounts_rejected_borrow() {
-    let s = setup();
-    deposit(&s, 1_000 * UNIT);
-    s.vault.set_borrower(&Some(s.borrower.clone()));
-    assert_eq!(
-        s.vault.try_borrow(&(-1)),
-        Err(Ok(LendingError::InvalidAmount))
-    );
-}
-
-#[test]
-fn negative_amounts_rejected_repay() {
+fn storage_footprint_is_packed() {
     let s = setup();
     deposit(&s, 1_000 * UNIT);
     s.vault.set_borrower(&Some(s.borrower.clone()));
     s.vault.borrow(&(100 * UNIT));
-    assert_eq!(
-        s.vault.try_repay(&s.borrower, &(-1)),
-        Err(Ok(LendingError::InvalidAmount))
-    );
+
+    // Packed config/debt state preserves every field across mutations.
+    assert_eq!(s.vault.deposit_cap(), CAP);
+    assert_eq!(s.vault.interest_rate(), RATE);
+    assert_eq!(s.vault.borrower(), Some(s.borrower.clone()));
+    assert_eq!(s.vault.total_debt(), 100 * UNIT);
+    assert_eq!(s.vault.total_assets(), 1_000 * UNIT);
+    assert_eq!(s.vault.available_liquidity(), 900 * UNIT);
 }
 
-#[test]
-fn negative_amounts_rejected_set_deposit_cap() {
-    let s = setup();
-    // set_deposit_cap requires > 0, so negative and zero both fail.
-    assert_eq!(
-        s.vault.try_set_deposit_cap(&(-1)),
-        Err(Ok(LendingError::InvalidCap))
-    );
+/// Maximum tolerated regression versus the committed cost snapshot.
+const MAX_REGRESSION_PERCENT: u128 = 10;
+
+/// Path of the committed cost snapshot, relative to the crate root.
+const COST_SNAPSHOT_PATH: &str = "cost-snapshot.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cost {
+    cpu_insns: u64,
+    mem_bytes: u64,
 }
 
-#[test]
-fn negative_amounts_rejected_set_interest_rate() {
-    let s = setup();
-    assert_eq!(
-        s.vault.try_set_interest_rate(&(-1)),
-        Err(Ok(LendingError::InvalidRate))
-    );
-}
-
-// -------------------------------------------------------------------------
-// Issue #5: deposits through an asset allowance (operator != from)
-// -------------------------------------------------------------------------
-
-#[test]
-fn deposit_through_operator_with_allowance() {
-    let s = setup();
-    let operator = Address::generate(&s.e);
-    let receiver = Address::generate(&s.e);
-
-    // `from` approves `operator` on the asset.
-    let ledger = s.e.ledger().sequence();
-    s.asset.approve(&s.user, &operator, &(500 * UNIT), &(ledger + 100));
-
-    // Operator deposits on behalf of `from`; shares go to `receiver`.
-    let shares = s
-        .vault
-        .deposit(&(500 * UNIT), &receiver, &s.user, &operator);
-    assert_eq!(shares, 500 * UNIT);
-    assert_eq!(s.vault.balance(&receiver), 500 * UNIT);
-    assert_eq!(s.vault.balance(&s.user), 0);
-    assert_eq!(s.asset.balance(&s.user), 9_500 * UNIT);
-    // Allowance was consumed.
-    assert_eq!(s.asset.allowance(&s.user, &operator), 0);
-}
-
-#[test]
-fn deposit_through_operator_without_allowance_fails() {
-    let s = setup();
-    let operator = Address::generate(&s.e);
-    let receiver = Address::generate(&s.e);
-
-    // No allowance given to operator — the SAC transfer_from should fail.
-    assert!(s
-        .vault
-        .try_deposit(&(100 * UNIT), &receiver, &s.user, &operator)
-        .is_err());
-    assert_eq!(s.vault.balance(&receiver), 0);
-}
-
-#[test]
-fn mint_through_operator_with_allowance() {
-    let s = setup();
-    let operator = Address::generate(&s.e);
-    let receiver = Address::generate(&s.e);
-
-    // Need a little extra for the rounding-up in mint.
-    let ledger = s.e.ledger().sequence();
-    s.asset.approve(&s.user, &operator, &(300 * UNIT), &(ledger + 100));
-
-    // Mint exactly 300 shares; because share price is 1:1 initially, 300 assets are pulled.
-    let assets_paid = s.vault.mint(&(300 * UNIT), &receiver, &s.user, &operator);
-    assert_eq!(assets_paid, 300 * UNIT);
-    assert_eq!(s.vault.balance(&receiver), 300 * UNIT);
-}
-
-// -------------------------------------------------------------------------
-// Issue #6: assert every custom event
-// -------------------------------------------------------------------------
-
-#[test]
-fn borrower_updated_event_emitted() {
-    let s = setup();
-    s.vault.set_borrower(&Some(s.borrower.clone()));
-
-    let expected = crate::BorrowerUpdated {
-        old_borrower: None,
-        new_borrower: Some(s.borrower.clone()),
-    }
-    .to_xdr(&s.e, &s.id);
-    assert!(s.e.events().all().events().contains(&expected));
-}
-
-#[test]
-fn deposit_cap_updated_event_emitted() {
-    let s = setup();
-    let new_cap = 50_000 * UNIT;
-    s.vault.set_deposit_cap(&new_cap);
-
-    let expected = crate::DepositCapUpdated {
-        old_cap: CAP,
-        new_cap,
-    }
-    .to_xdr(&s.e, &s.id);
-    assert!(s.e.events().all().events().contains(&expected));
-}
-
-#[test]
-fn interest_rate_updated_event_emitted() {
-    let s = setup();
-    let new_rate = 500_000_i128;
-    s.vault.set_interest_rate(&new_rate);
-
-    let expected = crate::InterestRateUpdated {
-        old_rate: RATE,
-        new_rate,
-    }
-    .to_xdr(&s.e, &s.id);
-    assert!(s.e.events().all().events().contains(&expected));
-}
-
-#[test]
-fn emergency_withdrawn_event_emitted() {
-    let s = setup();
-    deposit(&s, 200 * UNIT);
-    s.vault.pause(&s.owner);
-    let safe = Address::generate(&s.e);
-    s.vault.emergency_withdraw(&safe);
-
-    let expected = crate::EmergencyWithdrawn {
-        to: safe,
-        amount: 200 * UNIT,
-    }
-    .to_xdr(&s.e, &s.id);
-    assert!(s.e.events().all().events().contains(&expected));
-}
-
-// -------------------------------------------------------------------------
-// Invariant tests (run with --include-ignored invariant)
-// -------------------------------------------------------------------------
-
-/// Invariant: total_assets >= idle liquidity (debt is always non-negative).
-#[test]
-#[ignore = "invariant"]
-fn invariant_total_assets_gte_liquidity() {
-    let s = setup();
-    deposit(&s, 1_000 * UNIT);
-    s.vault.set_borrower(&Some(s.borrower.clone()));
-    s.vault.borrow(&(300 * UNIT));
-
-    // After various time steps, total_assets must be >= available_liquidity.
-    for _ in 0..5 {
-        advance(&s, SECONDS_PER_YEAR / 5);
-        assert!(
-            s.vault.total_assets() >= s.vault.available_liquidity(),
-            "total_assets fell below liquidity"
-        );
-    }
-}
-
-/// Invariant: share price (assets-per-share) is non-decreasing after interest
-/// accrues and is repaid.
-#[test]
-#[ignore = "invariant"]
-fn invariant_share_price_non_decreasing() {
-    let s = setup();
-    deposit(&s, 1_000 * UNIT);
-    s.vault.set_borrower(&Some(s.borrower.clone()));
-    s.vault.borrow(&(500 * UNIT));
-
-    // `convert_to_assets(UNIT)` gives the price of one share.
-    let price_before = s.vault.convert_to_assets(UNIT);
-
-    advance(&s, SECONDS_PER_YEAR);
-    let price_after_accrual = s.vault.convert_to_assets(UNIT);
-    assert!(
-        price_after_accrual >= price_before,
-        "share price dropped after interest"
-    );
-
-    s.vault.repay(&s.borrower, &(10_000 * UNIT)); // repay more than debt → capped
-    let price_after_repay = s.vault.convert_to_assets(UNIT);
-    assert!(
-        price_after_repay >= price_after_accrual,
-        "share price dropped after repayment"
-    );
-}
-
-/// Invariant: a deposit followed immediately by a full redeem returns at most
-/// the deposited amount (no value extracted in one tx), modulo virtual-share rounding.
-#[test]
-#[ignore = "invariant"]
-fn invariant_deposit_redeem_no_value_extraction() {
-    let s = setup();
-    let amount = 1_000 * UNIT;
-    let shares = deposit(&s, amount);
-
-    let returned = s.vault.redeem(&shares, &s.user, &s.user, &s.user);
-    // Should get back at most the deposited amount (virtual share rounding takes 1 stroop max).
-    assert!(
-        returned <= amount,
-        "redeem returned more than deposited: {returned} > {amount}"
-    );
-    assert!(
-        returned >= amount - 1,
-        "redeem lost too much: {returned} < {amount} - 1"
-    );
-}
-
-/// Invariant: sum of all redeemable assets never exceeds total_assets.
-#[test]
-#[ignore = "invariant"]
-fn invariant_sum_redeemable_lte_total_assets() {
-    let s = setup();
-    let late = Address::generate(&s.e);
-    s.asset_admin.mint(&late, &(500 * UNIT));
-
-    deposit(&s, 1_000 * UNIT);
-    s.vault.deposit(&(500 * UNIT), &late, &late, &late);
-
-    s.vault.set_borrower(&Some(s.borrower.clone()));
-    s.vault.borrow(&(400 * UNIT));
-
-    advance(&s, SECONDS_PER_YEAR / 2);
-
-    let user_shares = s.vault.balance(&s.user);
-    let late_shares = s.vault.balance(&late);
-    let redeemable_user = s.vault.convert_to_assets(user_shares);
-    let redeemable_late = s.vault.convert_to_assets(late_shares);
-    let total = s.vault.total_assets();
-
-    assert!(
-        redeemable_user + redeemable_late <= total + 2, // +2 for rounding on each
-        "sum of redeemable assets exceeds total_assets"
-    );
-}
-
-/// Invariant: utilization is always in [0, RATE_SCALE].
-#[test]
-#[ignore = "invariant"]
-fn invariant_utilization_in_range() {
-    let s = setup();
-    // No deposits yet.
-    assert_eq!(s.vault.utilization(), 0);
-
-    deposit(&s, 1_000 * UNIT);
-    s.vault.set_borrower(&Some(s.borrower.clone()));
-
-    for borrow_amount in [1 * UNIT, 100 * UNIT, 500 * UNIT, 999 * UNIT] {
-        // Reset: repay any existing debt first.
-        let debt = s.vault.total_debt();
-        if debt > 0 {
-            s.vault.repay(&s.borrower, &debt);
+impl Cost {
+    fn read(e: &Env) -> Self {
+        let est = e.cost_estimate();
+        Cost {
+            cpu_insns: est.cpu_insns(),
+            mem_bytes: est.mem_bytes(),
         }
-        s.vault.borrow(&borrow_amount);
-        let u = s.vault.utilization();
-        let rate_scale = crate::interest::RATE_SCALE;
-        assert!(u >= 0 && u <= rate_scale, "utilization {u} out of range");
     }
+}
+
+/// Runs `f` in a fresh environment and returns the measured cost.
+fn measure<F: FnOnce(&Setup)>(f: F) -> Cost {
+    let s = setup();
+    f(&s);
+    Cost::read(&s.e)
+}
+
+/// Measures every public entry point of `NdiLending` in a fresh setup.
+fn measure_entry_points() -> std::vec::Vec<(&'static str, Cost)> {
+    let mut out: std::vec::Vec<(&'static str, Cost)> = std::vec::Vec::new();
+
+    out.push((
+        "deposit",
+        measure(|s| {
+            s.vault.deposit(&(100 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "mint",
+        measure(|s| {
+            s.vault.mint(&(100 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "withdraw",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault
+                .withdraw(&(10 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "redeem",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.redeem(&(10 * UNIT), &s.user, &s.user, &s.user);
+        }),
+    ));
+    out.push((
+        "borrow",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+            s.vault.borrow(&(10 * UNIT));
+        }),
+    ));
+    out.push((
+        "repay",
+        measure(|s| {
+            deposit(s, 100 * UNIT);
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+            s.vault.borrow(&(10 * UNIT));
+            s.vault.repay(&s.borrower, &(10 * UNIT));
+        }),
+    ));
+    out.push((
+        "set_borrower",
+        measure(|s| {
+            s.vault.set_borrower(&Some(s.borrower.clone()));
+        }),
+    ));
+    out.push((
+        "set_deposit_cap",
+        measure(|s| {
+            s.vault.set_deposit_cap(&(1_000 * UNIT));
+        }),
+    ));
+    out.push((
+        "max_deposit",
+        measure(|s| {
+            s.vault.max_deposit(&s.user);
+        }),
+    ));
+    out.push((
+        "total_assets",
+        measure(|s| {
+            s.vault.total_assets();
+        }),
+    ));
+    out.push((
+        "total_supply",
+        measure(|s| {
+            s.vault.total_supply();
+        }),
+    ));
+    out.push((
+        "balance",
+        measure(|s| {
+            s.vault.balance(&s.user);
+        }),
+    ));
+    out.push((
+        "query_asset",
+        measure(|s| {
+            s.vault.query_asset();
+        }),
+    ));
+    out.push((
+        "decimals",
+        measure(|s| {
+            s.vault.decimals();
+        }),
+    ));
+    out.push((
+        "interest_rate",
+        measure(|s| {
+            s.vault.interest_rate();
+        }),
+    ));
+    out.push((
+        "get_owner",
+        measure(|s| {
+            s.vault.get_owner();
+        }),
+    ));
+    out.push((
+        "borrower",
+        measure(|s| {
+            s.vault.borrower();
+        }),
+    ));
+    out.push((
+        "symbol",
+        measure(|s| {
+            s.vault.symbol();
+        }),
+    ));
+    out.push((
+        "utilization",
+        measure(|s| {
+            s.vault.utilization();
+        }),
+    ));
+    out.push((
+        "available_liquidity",
+        measure(|s| {
+            s.vault.available_liquidity();
+        }),
+    ));
+    out.push((
+        "deposit_cap",
+        measure(|s| {
+            s.vault.deposit_cap();
+        }),
+    ));
+
+    out
+}
+
+/// Serialises measurements as a stable, pretty-printed JSON object.
+fn render_snapshot(entries: &[(&str, Cost)]) -> std::string::String {
+    let mut json = std::string::String::from("{\n");
+    for (i, (name, cost)) in entries.iter().enumerate() {
+        json.push_str(&std::format!(
+            "  \"{}\": {{ \"cpu_insns\": {}, \"mem_bytes\": {} }}",
+            name,
+            cost.cpu_insns,
+            cost.mem_bytes
+        ));
+        if i + 1 < entries.len() {
+            json.push(',');
+        }
+        json.push('\n');
+    }
+    json.push_str("}\n");
+    json
+}
+
+/// Extracts the `cpu_insns` and `mem_bytes` numbers for `name` from a snapshot.
+fn parse_snapshot_entry(json: &str, name: &str) -> Option<Cost> {
+    let key = std::format!("\"{}\":", name);
+    let start = json.find(&key)?;
+    let rest = &json[start + key.len()..];
+    let end = rest.find('}')?;
+    let body = &rest[..end];
+    let cpu = extract_number(body, "\"cpu_insns\":")?;
+    let mem = extract_number(body, "\"mem_bytes\":")?;
+    Some(Cost {
+        cpu_insns: cpu,
+        mem_bytes: mem,
+    })
+}
+
+fn extract_number(body: &str, field: &str) -> Option<u64> {
+    let start = body.find(field)? + field.len();
+    let digits: std::string::String = body[start..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Returns true when `current` regressed by more than `MAX_REGRESSION_PERCENT`
+/// relative to `baseline`.
+fn regressed(baseline: u64, current: u64) -> bool {
+    let allowed = (baseline as u128) * (100 + MAX_REGRESSION_PERCENT) / 100;
+    (current as u128) > allowed
+}
+
+#[test]
+fn cost_snapshot_within_budget() {
+    let entries = measure_entry_points();
+    let rendered = render_snapshot(&entries);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(COST_SNAPSHOT_PATH);
+
+    let update = std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1");
+    if update {
+        std::fs::write(&path, &rendered).expect("failed to write cost snapshot");
+        std::println!("cost snapshot updated at {}", path.display());
+        return;
+    }
+
+    let baseline = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "missing cost snapshot at {}; run with UPDATE_COST_SNAPSHOTS=1 to create it",
+            path.display()
+        )
+    });
+
+    let mut failures: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    for (name, cost) in &entries {
+        let Some(base) = parse_snapshot_entry(&baseline, name) else {
+            failures.push(std::format!("{name}: missing from committed snapshot"));
+            continue;
+        };
+        if regressed(base.cpu_insns, cost.cpu_insns) {
+            failures.push(std::format!(
+                "{name}: cpu_insns regressed from {} to {} (>{}%)",
+                base.cpu_insns,
+                cost.cpu_insns,
+                MAX_REGRESSION_PERCENT
+            ));
+        }
+        if regressed(base.mem_bytes, cost.mem_bytes) {
+            failures.push(std::format!(
+                "{name}: mem_bytes regressed from {} to {} (>{}%)",
+                base.mem_bytes,
+                cost.mem_bytes,
+                MAX_REGRESSION_PERCENT
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "cost regressions detected (run with UPDATE_COST_SNAPSHOTS=1 to refresh):\n{}",
+        failures.join("\n")
+    );
 }

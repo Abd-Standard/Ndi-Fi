@@ -62,6 +62,19 @@ contract NdiStaking is Ownable, ReentrancyGuard {
     /// @notice Total amount of stake tokens currently staked.
     uint256 public totalStaked;
 
+    /// @notice Address that has been proposed as the next owner and must accept the role.
+    address public pendingOwner;
+
+    /// @notice Emitted when a new owner is proposed.
+    /// @param previousOwner Current owner proposing the transfer.
+    /// @param newOwner Address proposed as the next owner.
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+
+    /// @notice Emitted when ownership is transferred to a new owner.
+    /// @param previousOwner Previous owner.
+    /// @param newOwner New owner.
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
     /// @notice Emitted when an account stakes tokens.
     /// @param user Account that staked.
     /// @param amount Amount of tokens staked.
@@ -184,6 +197,7 @@ contract NdiStaking is Ownable, ReentrancyGuard {
     function executeWithdrawal() external nonReentrant {
         WithdrawalRequest storage req = withdrawalRequests[msg.sender];
         require(req.exists, "No withdrawal requested");
+        // slither-disable-next-line timestamp
         require(block.timestamp >= req.requestedAt + WITHDRAW_WAIT, "Too early");
 
         StakeInfo storage s = stakes[msg.sender];
@@ -195,8 +209,12 @@ contract NdiStaking is Ownable, ReentrancyGuard {
         // Store values before withdrawal
         uint256 stakedAmount = s.amount;
 
-        // Mark as withdrawn
+        // Mark as withdrawn and clear state before external calls (checks-effects-interactions)
         s.withdrawn = true;
+        s.amount = 0;
+        s.rewardsClaimed += reward;
+        totalStaked -= stakedAmount;
+        delete withdrawalRequests[msg.sender];
 
         // Withdraw principal from vault by redeeming all shares owned by this contract
         uint256 sharesToRedeem = vault.balanceOf(address(this));
@@ -204,19 +222,9 @@ contract NdiStaking is Ownable, ReentrancyGuard {
 
         if (reward > 0) {
             rewardToken.safeTransfer(msg.sender, reward);
-            s.rewardsClaimed += reward;
         }
 
-        totalStaked -= stakedAmount;
-
-        delete withdrawalRequests[msg.sender];
-
         emit Withdrawn(msg.sender, stakedAmount, reward);
-
-        // Don't delete stake info - just mark it as withdrawn with amount = 0
-        // This allows external contracts to verify the withdrawal status
-        s.amount = 0;
-        // s.withdrawn is already set to true above
     }
 
     /// @notice Returns vault profits that exceed the recorded total staked amount.
@@ -230,9 +238,42 @@ contract NdiStaking is Ownable, ReentrancyGuard {
     /// @dev Only callable by the owner.
     /// @param to Address receiving the profits.
     function skimProfits(address to) external onlyOwner nonReentrant {
+        require(to != address(0), "Zero address");
         uint256 profit = getProfits();
         require(profit > 0, "No profits");
         vault.withdraw(profit, to, address(this));
         emit ProfitsSkimmed(to, profit);
+    }
+
+    /// @notice Proposes a new owner that must accept ownership in a second step.
+    /// @dev Only callable by the owner.
+    /// @param newOwner Address proposed as the next owner.
+    function proposeOwner(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "Zero address");
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner(), newOwner);
+    }
+
+    /// @notice Accepts a pending ownership transfer.
+    /// @dev Only callable by the pending owner.
+    function acceptOwner() external {
+        require(msg.sender == pendingOwner, "Not pending owner");
+        address previousOwner = owner();
+        pendingOwner = address(0);
+        _transferOwnership(msg.sender);
+        emit OwnershipTransferred(previousOwner, msg.sender);
+    }
+
+    /// @notice Revokes a pending ownership proposal.
+    /// @dev Only callable by the owner.
+    function revokePendingOwner() external onlyOwner {
+        pendingOwner = address(0);
+    }
+
+    /// @notice Renounces ownership and clears any pending ownership proposal.
+    /// @dev Only callable by the owner.
+    function renounceOwnership() public override onlyOwner {
+        pendingOwner = address(0);
+        super.renounceOwnership();
     }
 }

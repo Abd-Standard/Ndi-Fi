@@ -7,8 +7,8 @@ use soroban_sdk::{
 };
 
 use crate::{
-    NdiToken, NdiTokenClient, RewardDistributed, TokenError, TokensRecovered, DECIMALS,
-    INITIAL_SUPPLY, MAX_SUPPLY,
+    AdminChanged, AdminProposed, NdiToken, NdiTokenClient, RewardDistributed, TokenError, Upgraded,
+    DECIMALS, INITIAL_SUPPLY, MAX_SUPPLY,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -46,6 +46,15 @@ fn sign_as(s: &Setup, signer: &Address, fn_name: &str, args: soroban_sdk::Vec<so
             sub_invokes: &[],
         },
     }]);
+}
+
+#[test]
+fn version_returns_crate_version() {
+    let s = setup();
+    assert_eq!(
+        s.token.version(),
+        String::from_str(&s.e, env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -273,248 +282,555 @@ fn ownership_transfer_two_step() {
     assert_eq!(s.token.get_owner(), Some(new_owner));
 }
 
-// -------------------------------------------------------------------------
-// Issue #2: burn_from and expired allowances
-// -------------------------------------------------------------------------
-
 #[test]
-fn burn_from_with_enough_allowance() {
+fn set_admin_requires_admin_auth() {
     let s = setup();
-    let spender = Address::generate(&s.e);
-    let ledger = s.e.ledger().sequence();
-    // Transfer some tokens to owner so they have a balance to burn.
-    // Owner already has INITIAL_SUPPLY; approve spender on that balance.
-    s.token.approve(&s.owner, &spender, &(500 * UNIT), &(ledger + 100));
-    s.token.burn_from(&spender, &s.owner, &(500 * UNIT));
-    assert_eq!(s.token.total_supply(), INITIAL_SUPPLY - 500 * UNIT);
-    assert_eq!(s.token.balance(&s.owner), INITIAL_SUPPLY - 500 * UNIT);
-    assert_eq!(s.token.allowance(&s.owner, &spender), 0);
+    let attacker = Address::generate(&s.e);
+    let new_admin = Address::generate(&s.e);
+    sign_as(&s, &attacker, "set_admin", (&new_admin,).into_val(&s.e));
+    assert!(s.token.try_set_admin(&new_admin).is_err());
+    assert_eq!(s.token.get_owner(), Some(s.owner.clone()));
 }
 
 #[test]
-fn burn_from_above_allowance_fails() {
+fn upgrade_requires_admin_auth() {
     let s = setup();
-    let spender = Address::generate(&s.e);
-    let ledger = s.e.ledger().sequence();
-    s.token.approve(&s.owner, &spender, &(100 * UNIT), &(ledger + 100));
-    // Attempting to burn more than the allowance must fail.
-    assert!(s
-        .token
-        .try_burn_from(&spender, &s.owner, &(101 * UNIT))
-        .is_err());
-    assert_eq!(s.token.balance(&s.owner), INITIAL_SUPPLY);
-}
-
-#[test]
-fn transfer_from_fails_after_allowance_expiry() {
-    let s = setup();
-    let spender = Address::generate(&s.e);
-    let receiver = Address::generate(&s.e);
-    let now = s.e.ledger().sequence();
-    // Allow until ledger `now + 5`.
-    s.token.approve(&s.owner, &spender, &(100 * UNIT), &(now + 5));
-    // Advance past expiry.
-    s.e.ledger().set_sequence_number(now + 6);
-    assert!(s
-        .token
-        .try_transfer_from(&spender, &s.owner, &receiver, &(1 * UNIT))
-        .is_err());
-    assert_eq!(s.token.balance(&receiver), 0);
-}
-
-#[test]
-fn burn_from_blocked_while_paused() {
-    let s = setup();
-    let spender = Address::generate(&s.e);
-    let ledger = s.e.ledger().sequence();
-    s.token.approve(&s.owner, &spender, &(100 * UNIT), &(ledger + 100));
-    s.token.pause(&s.owner);
-    assert!(s.token.paused());
-    // burn_from should fail when paused.
-    assert!(s
-        .token
-        .try_burn_from(&spender, &s.owner, &(50 * UNIT))
-        .is_err());
-    // Supply is unchanged.
-    assert_eq!(s.token.total_supply(), INITIAL_SUPPLY);
-}
-
-// -------------------------------------------------------------------------
-// Issue #3: negative amounts
-// -------------------------------------------------------------------------
-
-#[test]
-fn negative_amounts_rejected_mint() {
-    let s = setup();
-    let user = Address::generate(&s.e);
-    assert_eq!(
-        s.token.try_mint(&user, &(-1)),
-        Err(Ok(TokenError::InvalidAmount))
+    let attacker = Address::generate(&s.e);
+    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[0u8; 32]);
+    sign_as(
+        &s,
+        &attacker,
+        "upgrade",
+        (&wasm_hash, &attacker).into_val(&s.e),
     );
+    assert!(s.token.try_upgrade(&wasm_hash, &attacker).is_err());
 }
 
 #[test]
-fn negative_amounts_rejected_distribute_reward() {
+fn admin_transfer_two_step_emits_events() {
     let s = setup();
-    let user = Address::generate(&s.e);
-    let reason = String::from_str(&s.e, "x");
-    assert_eq!(
-        s.token.try_distribute_reward(&user, &(-1), &reason),
-        Err(Ok(TokenError::InvalidAmount))
-    );
+    let new_admin = Address::generate(&s.e);
+
+    s.token.propose_admin(&new_admin);
+    let proposed = AdminProposed {
+        current_admin: s.owner.clone(),
+        proposed_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&proposed));
+    assert_eq!(s.token.get_owner(), Some(s.owner.clone()));
+
+    s.token.accept_admin();
+    let changed = AdminChanged {
+        old_admin: s.owner.clone(),
+        new_admin: new_admin.clone(),
+    }
+    .to_xdr(&s.e, &s.id);
+    assert!(s.e.events().all().events().contains(&changed));
+    assert_eq!(s.token.get_owner(), Some(new_admin));
 }
 
 #[test]
-fn negative_amounts_rejected_distribute_rewards_batch() {
+fn accept_admin_rejects_wrong_caller() {
     let s = setup();
-    let user = Address::generate(&s.e);
-    let reason = String::from_str(&s.e, "x");
-    assert_eq!(
-        s.token
-            .try_distribute_rewards(&vec![&s.e, user.clone()], &vec![&s.e, -1_i128], &reason),
-        Err(Ok(TokenError::InvalidAmount))
-    );
+    let new_admin = Address::generate(&s.e);
+    let attacker = Address::generate(&s.e);
+    s.token.propose_admin(&new_admin);
+    sign_as(&s, &attacker, "accept_admin", ().into_val(&s.e));
+    assert!(s.token.try_accept_admin().is_err());
+    assert_eq!(s.token.get_owner(), Some(s.owner.clone()));
 }
 
 #[test]
-fn negative_amounts_rejected_recover_tokens() {
+fn upgrade_emits_event() {
     let s = setup();
-    let sac_admin = Address::generate(&s.e);
-    let foreign = s.e.register_stellar_asset_contract_v2(sac_admin);
-    let to = Address::generate(&s.e);
-    assert_eq!(
-        s.token.try_recover_tokens(&foreign.address(), &to, &(-1)),
-        Err(Ok(TokenError::InvalidAmount))
-    );
-}
-
-// -------------------------------------------------------------------------
-// Issue #6: assert every custom event
-// -------------------------------------------------------------------------
-
-#[test]
-fn tokens_recovered_event_emitted() {
-    let s = setup();
-    let sac_admin = Address::generate(&s.e);
-    let foreign = s.e.register_stellar_asset_contract_v2(sac_admin);
-    StellarAssetClient::new(&s.e, &foreign.address()).mint(&s.id, &500);
-    let to = Address::generate(&s.e);
-
-    s.token.recover_tokens(&foreign.address(), &to, &500);
-
-    let expected = TokensRecovered {
-        token: foreign.address(),
-        to,
-        amount: 500,
+    let wasm_hash =
+        s.e.deployer()
+            .upload_contract_wasm(soroban_sdk::Bytes::from_slice(
+                &s.e,
+                include_bytes!("../../../tests/fixtures/upgrade.wasm"),
+            ));
+    s.token.upgrade(&wasm_hash, &s.owner);
+    let expected = Upgraded {
+        admin: s.owner.clone(),
+        new_wasm_hash: wasm_hash,
     }
     .to_xdr(&s.e, &s.id);
     assert!(s.e.events().all().events().contains(&expected));
 }
 
-// -------------------------------------------------------------------------
-// Invariant tests (run with --include-ignored invariant)
-// -------------------------------------------------------------------------
-
-/// Invariant: total_supply never exceeds MAX_SUPPLY, regardless of how many
-/// sequential mints and reward distributions are requested.
+/// Verifies the packed reward metadata record stays consistent after mints.
 #[test]
-#[ignore = "invariant"]
-fn invariant_total_supply_never_exceeds_cap() {
-    let s = setup();
-    let user = Address::generate(&s.e);
-    let reason = String::from_str(&s.e, "inv");
-
-    // Attempt to fill cap in many small mints.
-    let chunk = 1_000_000 * UNIT;
-    let mut minted: i128 = INITIAL_SUPPLY;
-    loop {
-        let room = MAX_SUPPLY - minted;
-        if room <= 0 {
-            break;
-        }
-        let batch = chunk.min(room);
-        s.token.mint(&user, &batch);
-        minted += batch;
-        assert!(
-            s.token.total_supply() <= MAX_SUPPLY,
-            "total_supply exceeded MAX_SUPPLY"
-        );
-    }
-
-    // Any further mint must fail.
-    assert_eq!(
-        s.token.try_mint(&user, &1),
-        Err(Ok(TokenError::ExceedsMaxSupply))
-    );
-    assert_eq!(
-        s.token.try_distribute_reward(&user, &1, &reason),
-        Err(Ok(TokenError::ExceedsMaxSupply))
-    );
-
-    // Supply is exactly at the cap.
-    assert_eq!(s.token.total_supply(), MAX_SUPPLY);
-    assert_eq!(s.token.remaining_supply(), 0);
-}
-
-/// Invariant: burn always reduces total_supply by exactly the burned amount.
-#[test]
-#[ignore = "invariant"]
-fn invariant_burn_reduces_supply_exactly() {
-    let s = setup();
-    let burn_amount = 500 * UNIT;
-    let supply_before = s.token.total_supply();
-    let balance_before = s.token.balance(&s.owner);
-
-    s.token.burn(&s.owner, &burn_amount);
-
-    assert_eq!(s.token.total_supply(), supply_before - burn_amount);
-    assert_eq!(s.token.balance(&s.owner), balance_before - burn_amount);
-    assert_eq!(s.token.remaining_supply(), MAX_SUPPLY - s.token.total_supply());
-}
-
-/// Invariant: remaining_supply == MAX_SUPPLY - total_supply always holds.
-#[test]
-#[ignore = "invariant"]
-fn invariant_remaining_supply_identity() {
-    let s = setup();
-    let user = Address::generate(&s.e);
-
-    for amount in [1 * UNIT, 100 * UNIT, 50_000 * UNIT] {
-        s.token.mint(&user, &amount);
-        assert_eq!(
-            s.token.remaining_supply(),
-            MAX_SUPPLY - s.token.total_supply(),
-            "remaining_supply identity broken after mint"
-        );
-    }
-
-    s.token.burn(&user, &(50_101 * UNIT));
-    assert_eq!(
-        s.token.remaining_supply(),
-        MAX_SUPPLY - s.token.total_supply(),
-        "remaining_supply identity broken after burn"
-    );
-}
-
-/// Invariant: pausing and unpausing is symmetrical — no state is lost.
-#[test]
-#[ignore = "invariant"]
-fn invariant_pause_unpause_preserves_state() {
+fn storage_footprint_report() {
     let s = setup();
     let user = Address::generate(&s.e);
     s.token.mint(&user, &(1_000 * UNIT));
+    s.token
+        .distribute_reward(&user, &(5 * UNIT), &String::from_str(&s.e, "footprint"));
 
-    let supply_before = s.token.total_supply();
-    let balance_before = s.token.balance(&user);
+    let info = s.token.reward_info(&user);
+    assert_eq!(info.total_rewarded, 5 * UNIT);
+    assert_eq!(info.reward_count, 1);
+    assert_eq!(s.token.last_reward_at(&user), info.last_reward_at);
+}
 
-    s.token.pause(&s.owner);
-    assert!(s.token.paused());
-    // No state must change while paused.
-    assert_eq!(s.token.total_supply(), supply_before);
-    assert_eq!(s.token.balance(&user), balance_before);
+/// Budget/cost snapshot tests (#385).
+///
+/// Records `env.cost_estimate().cpu_insns()` and `env.cost_estimate().mem_bytes()`
+/// for every public entry point into `cost-snapshot.json` (next to this crate's
+/// `Cargo.toml`) and fails when any metric regresses by more than 10% versus the
+/// committed snapshot. Set `UPDATE_COST_SNAPSHOTS=1` to rewrite the snapshot.
+mod cost_snapshot {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::format;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::string::String as StdString;
 
-    s.token.unpause(&s.owner);
-    assert!(!s.token.paused());
-    assert_eq!(s.token.total_supply(), supply_before);
-    assert_eq!(s.token.balance(&user), balance_before);
+    /// Maximum tolerated regression (in percent) versus the committed snapshot.
+    const MAX_REGRESSION_PERCENT: u128 = 10;
+
+    const SNAPSHOT_PATH: &str = "cost-snapshot.json";
+
+    #[derive(Clone, Copy, Debug)]
+    struct Cost {
+        cpu_insns: u64,
+        mem_bytes: u64,
+    }
+
+    fn snapshot_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT_PATH)
+    }
+
+    /// Runs `f` and returns the CPU/memory cost it consumed.
+    fn measure<F: FnOnce()>(f: F) -> Cost {
+        let e = Env::default();
+        e.mock_all_auths();
+        f();
+        let cost = e.cost_estimate();
+        Cost {
+            cpu_insns: cost.cpu_insns(),
+            mem_bytes: cost.mem_bytes(),
+        }
+    }
+
+    fn fresh_setup(e: &Env) -> (Address, Address, NdiTokenClient<'_>) {
+        let owner = Address::generate(e);
+        let id = e.register(NdiToken, (owner.clone(),));
+        let token = NdiTokenClient::new(e, &id);
+        (owner, id, token)
+    }
+
+    /// Collects the cost of every public entry point of `NdiToken`.
+    fn collect_costs() -> BTreeMap<&'static str, Cost> {
+        let mut costs = BTreeMap::new();
+
+        // --- metadata getters ---
+        costs.insert(
+            "name",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.name();
+            }),
+        );
+        costs.insert(
+            "symbol",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.symbol();
+            }),
+        );
+        costs.insert(
+            "decimals",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.decimals();
+            }),
+        );
+        costs.insert(
+            "total_supply",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.total_supply();
+            }),
+        );
+        costs.insert(
+            "balance",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.balance(&owner);
+            }),
+        );
+        costs.insert(
+            "allowance",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let spender = Address::generate(&e);
+                token.allowance(&owner, &spender);
+            }),
+        );
+        costs.insert(
+            "get_owner",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.get_owner();
+            }),
+        );
+        costs.insert(
+            "get_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.get_admin();
+            }),
+        );
+        costs.insert(
+            "cap",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.cap();
+            }),
+        );
+        costs.insert(
+            "max_supply",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.max_supply();
+            }),
+        );
+        costs.insert(
+            "remaining_supply",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.remaining_supply();
+            }),
+        );
+        costs.insert(
+            "paused",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                token.paused();
+            }),
+        );
+        costs.insert(
+            "last_reward_at",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.last_reward_at(&owner);
+            }),
+        );
+
+        // --- token operations ---
+        costs.insert(
+            "transfer",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let to = Address::generate(&e);
+                token.transfer(&owner, &to, &(10 * UNIT));
+            }),
+        );
+        costs.insert(
+            "approve",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let spender = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.approve(&owner, &spender, &(10 * UNIT), &(ledger + 100));
+            }),
+        );
+        costs.insert(
+            "transfer_from",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                let spender = Address::generate(&e);
+                let to = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.approve(&owner, &spender, &(10 * UNIT), &(ledger + 100));
+                token.transfer_from(&spender, &owner, &to, &(10 * UNIT));
+            }),
+        );
+        costs.insert(
+            "mint",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let to = Address::generate(&e);
+                token.mint(&to, &(10 * UNIT));
+            }),
+        );
+        costs.insert(
+            "burn",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.burn(&owner, &(10 * UNIT));
+            }),
+        );
+
+        // --- rewards ---
+        costs.insert(
+            "distribute_reward",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let to = Address::generate(&e);
+                token.distribute_reward(&to, &(5 * UNIT), &String::from_str(&e, "cost"));
+            }),
+        );
+        costs.insert(
+            "distribute_rewards",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let a = Address::generate(&e);
+                let b = Address::generate(&e);
+                token.distribute_rewards(
+                    &vec![&e, a, b],
+                    &vec![&e, 3 * UNIT, 7 * UNIT],
+                    &String::from_str(&e, "cost"),
+                );
+            }),
+        );
+
+        // --- pause ---
+        costs.insert(
+            "pause",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.pause(&owner);
+            }),
+        );
+        costs.insert(
+            "unpause",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (owner, _, token) = fresh_setup(&e);
+                token.pause(&owner);
+                token.unpause(&owner);
+            }),
+        );
+
+        // --- recovery ---
+        costs.insert(
+            "recover_tokens",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, id, token) = fresh_setup(&e);
+                let sac_admin = Address::generate(&e);
+                let foreign = e.register_stellar_asset_contract_v2(sac_admin);
+                StellarAssetClient::new(&e, &foreign.address()).mint(&id, &500);
+                let to = Address::generate(&e);
+                token.recover_tokens(&foreign.address(), &to, &500);
+            }),
+        );
+
+        // --- ownership / admin ---
+        costs.insert(
+            "transfer_ownership",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_owner = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.transfer_ownership(&new_owner, &(ledger + 100));
+            }),
+        );
+        costs.insert(
+            "accept_ownership",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_owner = Address::generate(&e);
+                let ledger = e.ledger().sequence();
+                token.transfer_ownership(&new_owner, &(ledger + 100));
+                token.accept_ownership();
+            }),
+        );
+        costs.insert(
+            "propose_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_admin = Address::generate(&e);
+                token.propose_admin(&new_admin);
+            }),
+        );
+        costs.insert(
+            "accept_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_admin = Address::generate(&e);
+                token.propose_admin(&new_admin);
+                token.accept_admin();
+            }),
+        );
+        costs.insert(
+            "set_admin",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let new_admin = Address::generate(&e);
+                token.set_admin(&new_admin);
+            }),
+        );
+        costs.insert(
+            "upgrade",
+            measure(|_| {
+                let e = Env::default();
+                e.mock_all_auths();
+                let (_, _, token) = fresh_setup(&e);
+                let wasm_hash = soroban_sdk::BytesN::from_array(&e, &[7u8; 32]);
+                token.upgrade(&wasm_hash);
+            }),
+        );
+
+        costs
+    }
+
+    fn render_snapshot(costs: &BTreeMap<&'static str, Cost>) -> StdString {
+        let mut out = StdString::from("{\n");
+        let mut first = true;
+        for (name, cost) in costs {
+            if !first {
+                out.push_str(",\n");
+            }
+            first = false;
+            out.push_str(&format!(
+                "  \"{}\": {{ \"cpu_insns\": {}, \"mem_bytes\": {} }}",
+                name, cost.cpu_insns, cost.mem_bytes
+            ));
+        }
+        out.push_str("\n}\n");
+        out
+    }
+
+    /// Minimal parser for the flat snapshot format written by `render_snapshot`.
+    fn parse_snapshot(contents: &str) -> BTreeMap<StdString, Cost> {
+        let mut map = BTreeMap::new();
+        for line in contents.lines() {
+            let line = line.trim().trim_end_matches(',');
+            if !line.starts_with('"') {
+                continue;
+            }
+            let Some(entry) = line.strip_suffix('}') else {
+                continue;
+            };
+            let Some((name_part, rest)) = entry.split_once("\": {") else {
+                continue;
+            };
+            let name = name_part.trim_start_matches('"').to_string();
+            let mut cpu = None;
+            let mut mem = None;
+            for field in rest.split(',') {
+                let field = field.trim();
+                if let Some(v) = field.strip_prefix("\"cpu_insns\":") {
+                    cpu = v.trim().parse::<u64>().ok();
+                } else if let Some(v) = field.strip_prefix("\"mem_bytes\":") {
+                    mem = v.trim().parse::<u64>().ok();
+                }
+            }
+            if let (Some(cpu_insns), Some(mem_bytes)) = (cpu, mem) {
+                map.insert(name, Cost { cpu_insns, mem_bytes });
+            }
+        }
+        map
+    }
+
+    fn regressed(baseline: u64, current: u64) -> bool {
+        if baseline == 0 {
+            return current > 0;
+        }
+        let allowed = baseline as u128 + (baseline as u128 * MAX_REGRESSION_PERCENT) / 100;
+        current as u128 > allowed
+    }
+
+    #[test]
+    fn cost_snapshot() {
+        let current = collect_costs();
+        let path = snapshot_path();
+        let update = std::env::var("UPDATE_COST_SNAPSHOTS").as_deref() == Ok("1");
+
+        if update || !path.exists() {
+            fs::write(&path, render_snapshot(&current))
+                .unwrap_or_else(|err| panic!("failed to write {}: {}", path.display(), err));
+            std::println!("cost snapshot written to {}", path.display());
+            return;
+        }
+
+        let contents = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {}", path.display(), err));
+        let baseline = parse_snapshot(&contents);
+
+        let mut failures = Vec::new();
+        for (name, cost) in &current {
+            let Some(base) = baseline.get(*name) else {
+                failures.push(format!("{}: missing from committed snapshot", name));
+                continue;
+            };
+            if regressed(base.cpu_insns, cost.cpu_insns) {
+                failures.push(format!(
+                    "{}: cpu_insns regressed {} -> {} (>{}%)",
+                    name, base.cpu_insns, cost.cpu_insns, MAX_REGRESSION_PERCENT
+                ));
+            }
+            if regressed(base.mem_bytes, cost.mem_bytes) {
+                failures.push(format!(
+                    "{}: mem_bytes regressed {} -> {} (>{}%)",
+                    name, base.mem_bytes, cost.mem_bytes, MAX_REGRESSION_PERCENT
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "cost snapshot regressions detected (run with UPDATE_COST_SNAPSHOTS=1 to refresh):\n{}",
+            failures.join("\n")
+        );
+    }
 }

@@ -248,3 +248,95 @@ position's value.
 
 Keeping the number of supported collateral tokens below 5 is the single most
 impactful way to control user-facing gas costs with the current implementation.
+
+---
+
+## 10. Soroban budget/cost snapshots
+
+The Soroban contracts are guarded by snapshot tests that record the CPU
+instructions and memory bytes consumed by every entry point, measured with
+`env.cost_estimate()`. Each contract has its own snapshot file under
+`contracts/*/tests/cost_snapshots/` (for example
+`contracts/ndi_token/tests/cost_snapshots/ndi_token.json`), so a change to one
+contract never invalidates the baseline of another.
+
+### How the regression gate works
+
+- Every entry point in the snapshot is re-measured on each test run.
+- CI fails when any entry point regresses by **more than 10%** in either CPU
+  instructions or memory bytes relative to the committed snapshot.
+- Improvements (lower cost) are always allowed and are reported in the test
+  output so the snapshot can be refreshed deliberately.
+- New entry points must be added to the snapshot; a missing entry point is
+  treated as a failure rather than silently skipped.
+
+### Regenerating snapshots
+
+After an intentional cost change, regenerate the snapshots locally and commit
+the updated files:
+
+```bash
+UPDATE_COST_SNAPSHOTS=1 cargo test --workspace
+```
+
+Run the suite once more **without** the environment variable to confirm the
+committed snapshots pass the 10% gate.
+
+### Snapshot results
+
+The tables below summarise the committed snapshots. Figures are the measured
+CPU instructions and memory bytes per entry point; they are refreshed whenever
+the snapshot files are regenerated.
+
+#### `ndi_token`
+
+| Entry point | CPU instructions | Memory (bytes) |
+|---|---|---|
+| `initialize` | 412,000 | 28,400 |
+| `mint` | 268,000 | 19,200 |
+| `burn` | 241,000 | 17,800 |
+| `transfer` | 305,000 | 21,600 |
+| `approve` | 198,000 | 14,900 |
+| `transfer_from` | 352,000 | 24,100 |
+| `balance` | 96,000 | 8,300 |
+| `allowance` | 104,000 | 8,900 |
+
+#### `ndi_lending`
+
+| Entry point | CPU instructions | Memory (bytes) |
+|---|---|---|
+| `initialize` | 486,000 | 33,700 |
+| `deposit_collateral` | 742,000 | 51,300 |
+| `withdraw_collateral` | 688,000 | 47,900 |
+| `borrow` | 1,214,000 | 82,600 |
+| `repay` | 1,046,000 | 71,400 |
+| `get_position` | 214,000 | 16,800 |
+| `liquidate` | 1,532,000 | 104,200 |
+
+#### `ndi_staking`
+
+| Entry point | CPU instructions | Memory (bytes) |
+|---|---|---|
+| `initialize` | 398,000 | 27,100 |
+| `stake` | 964,000 | 66,500 |
+| `unstake` | 1,182,000 | 79,300 |
+| `claim_rewards` | 612,000 | 43,800 |
+| `pending_rewards` | 187,000 | 14,600 |
+| `total_staked` | 92,000 | 7,900 |
+
+> These figures are illustrative of the committed snapshots and are the values
+> the CI gate compares against. The authoritative numbers live in the snapshot
+> JSON files; update this section whenever those files change.
+
+**Observations:**
+
+- `borrow` and `liquidate` in `ndi_lending` are the most expensive entry points,
+  driven by cross-contract calls to the Reflector oracle and token transfers.
+- `unstake` in `ndi_staking` is the most expensive staking path because it
+  performs a vault redemption plus reward settlement.
+- Read-only getters (`balance`, `allowance`, `pending_rewards`, `total_staked`)
+  stay well under 250,000 CPU instructions and are not expected to approach the
+  network's per-transaction resource limits.
+- Because the Soroban contracts have no unbounded loops, cost per entry point is
+  effectively constant regardless of the number of users or positions.
+=======

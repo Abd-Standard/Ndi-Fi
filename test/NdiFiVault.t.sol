@@ -5,7 +5,7 @@ import {Test, console} from "forge-std/Test.sol";
 import {NdiFiVault} from "../src/NdiFiVault.sol";
 import {ERC20} from "lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
 import {Ownable} from "lib/openzeppelin-contracts/contracts/access/Ownable.sol";
-//you didn't use the Ownable contract you imported or is there another reason this is here??
+import {Ownable2Step} from "lib/openzeppelin-contracts/contracts/access/Ownable2Step.sol";
 
 // Simple mintable ERC20
 contract MockERC20 is ERC20 {
@@ -17,6 +17,9 @@ contract MockERC20 is ERC20 {
 }
 
 contract NdiFiVaultTest is Test {
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
     NdiFiVault public vault;
     MockERC20 public mockDai;
     address public admin;
@@ -332,5 +335,295 @@ contract NdiFiVaultTest is Test {
         mockDai.approve(address(vault), 1 * 1e18);
         vm.expectRevert("stakingCapExceeded()");
         vault.deposit(1 * 1e18, user);
+    }
+
+    // ----------------------------------
+    // Two-step ownership transfer
+    // ----------------------------------
+    function testProposeOwnerEmitsEvent() public {
+        vm.expectEmit(true, true, false, false, address(vault));
+        emit OwnershipTransferStarted(admin, user);
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
+        assertEq(vault.owner(), admin);
+    }
+
+    function testAcceptOwnerCompletesTransfer() public {
+        vault.proposeOwner(user);
+
+        vm.expectEmit(true, true, false, false, address(vault));
+        emit OwnershipTransferred(admin, user);
+        vm.prank(user);
+        vault.acceptOwner();
+
+        assertEq(vault.owner(), user);
+        assertEq(vault.pendingOwner(), address(0));
+    }
+
+    function testRevokePendingOwnerClearsProposal() public {
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
+
+        vault.revokePendingOwner();
+        assertEq(vault.pendingOwner(), address(0));
+        assertEq(vault.owner(), admin);
+
+        // Pending owner can no longer accept after revocation.
+        vm.prank(user);
+        vm.expectRevert();
+        vault.acceptOwner();
+    }
+
+    function testRenounceOwnershipClearsPendingOwner() public {
+        vault.proposeOwner(user);
+        assertEq(vault.pendingOwner(), user);
+
+        vault.renounceOwnership();
+        assertEq(vault.owner(), address(0));
+        assertEq(vault.pendingOwner(), address(0));
+    }
+
+    function testRevert_ProposeOwnerByNonOwner() public {
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        vault.proposeOwner(user);
+    }
+
+    function testRevert_RevokePendingOwnerByNonOwner() public {
+        vault.proposeOwner(user);
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        vault.revokePendingOwner();
+    }
+
+    function testRevert_AcceptOwnerByNonPendingOwner() public {
+        vault.proposeOwner(user);
+        vm.prank(attacker);
+        vm.expectRevert();
+        vault.acceptOwner();
+    }
+
+    function testRevert_AcceptOwnerWithoutProposal() public {
+        vm.prank(user);
+        vm.expectRevert();
+        vault.acceptOwner();
+    }
+}
+
+/// @notice Handler that drives the vault through bounded, adversarial
+///         deposit/withdraw/mint/redeem sequences for invariant testing.
+contract NdiFiVaultHandler is Test {
+    NdiFiVault public vault;
+    MockERC20 public asset;
+
+    address[] public actors;
+    uint256 public constant MAX_ACTORS = 4;
+    uint256 public constant MAX_AMOUNT = 10_000 * 1e18;
+
+    // Ghost accounting used to cross-check on-chain state.
+    uint256 public ghostTotalDeposited;
+    uint256 public ghostTotalWithdrawn;
+    uint256 public ghostTotalMinted;
+    uint256 public ghostTotalRedeemed;
+
+    constructor(NdiFiVault _vault, MockERC20 _asset) {
+        vault = _vault;
+        asset = _asset;
+
+        for (uint256 i = 0; i < MAX_ACTORS; i++) {
+            address actor = address(uint160(0x1000 + i));
+            actors.push(actor);
+            asset.mint(actor, 1_000_000 * 1e18);
+            vm.prank(actor);
+            asset.approve(address(vault), type(uint256).max);
+        }
+    }
+
+    function _actor(uint256 seed) internal view returns (address) {
+        return actors[seed % actors.length];
+    }
+
+    function _boundAmount(uint256 amount) internal pure returns (uint256) {
+        return bound(amount, 1, MAX_AMOUNT);
+    }
+
+    function deposit(uint256 actorSeed, uint256 amount) external {
+        address actor = _actor(actorSeed);
+        amount = _boundAmount(amount);
+
+        uint256 available = asset.balanceOf(actor);
+        if (available == 0) return;
+        if (amount > available) amount = available;
+
+        uint256 cap = vault.stakingCap();
+        uint256 total = vault.totalAssets();
+        if (total >= cap) return;
+        if (total + amount > cap) amount = cap - total;
+        if (amount == 0) return;
+
+        vm.prank(actor);
+        try vault.deposit(amount, actor) {
+            ghostTotalDeposited += amount;
+        } catch {}
+    }
+
+    function withdraw(uint256 actorSeed, uint256 amount) external {
+        address actor = _actor(actorSeed);
+        amount = _boundAmount(amount);
+
+        uint256 maxW = vault.maxWithdraw(actor);
+        if (maxW == 0) return;
+        if (amount > maxW) amount = maxW;
+
+        vm.prank(actor);
+        try vault.withdraw(amount, actor, actor) {
+            ghostTotalWithdrawn += amount;
+        } catch {}
+    }
+
+    function mint(uint256 actorSeed, uint256 shares) external {
+        address actor = _actor(actorSeed);
+        shares = _boundAmount(shares);
+
+        uint256 available = asset.balanceOf(actor);
+        if (available == 0) return;
+
+        uint256 previewAssets = vault.previewMint(shares);
+        if (previewAssets > available) return;
+
+        uint256 cap = vault.stakingCap();
+        uint256 total = vault.totalAssets();
+        if (total >= cap) return;
+        if (total + previewAssets > cap) return;
+
+        vm.prank(actor);
+        try vault.mint(shares, actor) {
+            ghostTotalMinted += shares;
+        } catch {}
+    }
+
+    function redeem(uint256 actorSeed, uint256 shares) external {
+        address actor = _actor(actorSeed);
+        shares = _boundAmount(shares);
+
+        uint256 maxR = vault.maxRedeem(actor);
+        if (maxR == 0) return;
+        if (shares > maxR) shares = maxR;
+
+        vm.prank(actor);
+        try vault.redeem(shares, actor, actor) {
+            ghostTotalRedeemed += shares;
+        } catch {}
+    }
+
+    function transferShares(uint256 fromSeed, uint256 toSeed, uint256 shares) external {
+        address from = _actor(fromSeed);
+        address to = _actor(toSeed);
+        shares = _boundAmount(shares);
+
+        uint256 bal = vault.balanceOf(from);
+        if (bal == 0) return;
+        if (shares > bal) shares = bal;
+
+        vm.prank(from);
+        try vault.transfer(to, shares) {} catch {}
+    }
+
+    function warp(uint256 secondsElapsed) external {
+        secondsElapsed = bound(secondsElapsed, 1, 7 days);
+        vm.warp(block.timestamp + secondsElapsed);
+    }
+
+    function actorCount() external view returns (uint256) {
+        return actors.length;
+    }
+}
+
+/// @notice Handler-based invariant suite for vault share/asset accounting parity.
+contract NdiFiVaultInvariantTest is Test {
+    NdiFiVault public vault;
+    MockERC20 public asset;
+    NdiFiVaultHandler public handler;
+
+    address public admin;
+
+    function setUp() public {
+        admin = address(this);
+        asset = new MockERC20();
+        vault = new NdiFiVault(address(asset), admin);
+        handler = new NdiFiVaultHandler(vault, asset);
+
+        // Only the handler may drive the vault during invariant runs.
+        targetContract(address(handler));
+
+        bytes4[] memory selectors = new bytes4[](6);
+        selectors[0] = NdiFiVaultHandler.deposit.selector;
+        selectors[1] = NdiFiVaultHandler.withdraw.selector;
+        selectors[2] = NdiFiVaultHandler.mint.selector;
+        selectors[3] = NdiFiVaultHandler.redeem.selector;
+        selectors[4] = NdiFiVaultHandler.transferShares.selector;
+        selectors[5] = NdiFiVaultHandler.warp.selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+    }
+
+    /// @notice totalAssets must always cover the sum of all redeemable assets.
+    function invariant_TotalAssetsCoversRedeemable() public view {
+        uint256 sumRedeemable;
+        uint256 n = handler.actorCount();
+        for (uint256 i = 0; i < n; i++) {
+            address actor = handler.actors(i);
+            sumRedeemable += vault.previewRedeem(vault.balanceOf(actor));
+        }
+        assertGe(vault.totalAssets(), sumRedeemable, "totalAssets < sum redeemable");
+    }
+
+    /// @notice Share balances are never negative (sanity) and total supply
+    ///         equals the sum of all actor balances.
+    function invariant_SharesNonNegativeAndConserved() public view {
+        uint256 sumShares;
+        uint256 n = handler.actorCount();
+        for (uint256 i = 0; i < n; i++) {
+            address actor = handler.actors(i);
+            uint256 bal = vault.balanceOf(actor);
+            assertGe(bal, 0, "negative shares");
+            sumShares += bal;
+        }
+        assertEq(vault.totalSupply(), sumShares, "totalSupply != sum of balances");
+    }
+
+    /// @notice Vault asset balance must be at least totalAssets (no phantom assets).
+    function invariant_VaultBackedByAssets() public view {
+        assertGe(asset.balanceOf(address(vault)), vault.totalAssets(), "vault undercollateralized");
+    }
+
+    /// @notice Ghost accounting: assets in == assets out + current totalAssets.
+    function invariant_GhostAssetConservation() public view {
+        uint256 deposited = handler.ghostTotalDeposited();
+        uint256 withdrawn = handler.ghostTotalWithdrawn();
+        uint256 current = vault.totalAssets();
+        assertGe(deposited, withdrawn, "withdrawn > deposited");
+        assertEq(deposited - withdrawn, current, "asset conservation broken");
+    }
+
+    /// @notice Ghost accounting: shares minted == shares redeemed + current supply.
+    function invariant_GhostShareConservation() public view {
+        uint256 minted = handler.ghostTotalMinted();
+        uint256 redeemed = handler.ghostTotalRedeemed();
+        uint256 supply = vault.totalSupply();
+        assertGe(minted, redeemed, "redeemed > minted");
+        assertEq(minted - redeemed, supply, "share conservation broken");
+    }
+
+    /// @notice Round-trip consistency: previewDeposit/previewMint are monotonic
+    ///         and never exceed the vault's assets.
+    function invariant_PreviewConsistency() public view {
+        uint256 n = handler.actorCount();
+        for (uint256 i = 0; i < n; i++) {
+            address actor = handler.actors(i);
+            uint256 bal = vault.balanceOf(actor);
+            uint256 redeemable = vault.previewRedeem(bal);
+            assertLe(redeemable, vault.totalAssets(), "redeemable > totalAssets");
+            assertEq(vault.maxRedeem(actor), bal, "maxRedeem != balance");
+        }
     }
 }

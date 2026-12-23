@@ -67,21 +67,40 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
+      # Budget/cost snapshot tests (issue #385). Each contract has a committed
+      # snapshot under stellar/cost-snapshots/; the tests fail when any entry
+      # point's CPU instructions or memory regress by more than 10%.
+      - name: cargo test cost snapshots
+        run: |
+          set -o pipefail
+          cargo test --locked cost_snapshot -- --nocapture 2>&1 | tee /tmp/cost-snapshot.log
+          if grep -q "COST REGRESSION" /tmp/cost-snapshot.log; then
+            echo "::error::Soroban cost regression detected (>10% vs committed snapshot). See diff below."
+            grep -A 20 "COST REGRESSION" /tmp/cost-snapshot.log || true
+            exit 1
+          fi
+
       - name: stellar contract build
         run: |
           stellar --version
-          stellar contract build
-          mkdir -p target/wasm32v1-none/release
-
-          # Also build inside Docker (which has the locked toolchain) and copy
-          # the resulting WASMs out of the container for the upload step.
-          docker run --name stellar-build ndi-fi-stellar \
-            cargo build --release --target wasm32v1-none
+          docker run --rm --name stellar-build \
+            -v "$PWD:/app/stellar" \
+            -w /app/stellar \
+            ndi-fi-stellar \
+            stellar contract build --locked
           for c in ndi_token ndi_lending ndi_staking; do
             docker cp "stellar-build:/app/stellar/target/wasm32v1-none/release/${c}.wasm" \
               target/wasm32v1-none/release/
           done
           docker rm stellar-build
+
+      - name: Verify reproducible .wasm digests
+        run: |
+          if [ ! -f deployments/wasm-digests.txt ]; then
+            echo "::error::deployments/wasm-digests.txt is missing"
+            exit 1
+          fi
+          sha256sum -c deployments/wasm-digests.txt
 
       # Retention is documented in CONTRIBUTING.md ("Build artifacts").
       - name: Upload compiled .wasm contracts
@@ -94,4 +113,35 @@ jobs:
             stellar/target/wasm32v1-none/release/ndi_staking.wasm
           if-no-files-found: error
           retention-days: 14
+
+  deploy-script-validate:
+    name: deploy_testnet.sh validate/dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate with default env
+        run: ./stellar/scripts/deploy_testnet.sh --validate
+
+      - name: Validate with LENDING_ASSET_ID / LP_TOKEN_ID overrides
+        env:
+          LENDING_ASSET_ID: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+          LP_TOKEN_ID: CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM
+        run: ./stellar/scripts/deploy_testnet.sh --validate
+
+      - name: Fail fast on invalid numeric input
+        run: |
+          set +e
+          output=$(INTEREST_RATE=abc ./stellar/scripts/deploy_testnet.sh --validate 2>&1)
+          status=$?
+          set -e
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::expected non-zero exit for INTEREST_RATE=abc"
+            exit 1
+          fi
+          if ! echo "$output" | grep -qi "INTEREST_RATE"; then
+            echo "::error::error message did not mention INTEREST_RATE"
+            exit 1
+          fi
 
