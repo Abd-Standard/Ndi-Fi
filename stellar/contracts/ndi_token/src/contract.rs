@@ -1,6 +1,6 @@
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
-    Env, MuxedAddress, String, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    Address, BytesN, Env, MuxedAddress, String, Vec,
 };
 use stellar_access::ownable::{self, Ownable};
 use stellar_contract_utils::{
@@ -50,6 +50,8 @@ pub enum TokenError {
     ExceedsMaxSupply = 5,
     /// Arithmetic overflow.
     MathOverflow = 6,
+    /// Operator is not the current owner.
+    Unauthorized = 7,
 }
 
 /// Packed per-recipient reward metadata stored under a single persistent key.
@@ -89,7 +91,7 @@ pub struct AdminProposed {
     #[topic]
     pub current_admin: Address,
     #[topic]
-    pub pending_admin: Address,
+    pub proposed_admin: Address,
 }
 
 /// Emitted when the admin actually changes (constructor, direct transfer or
@@ -131,6 +133,16 @@ fn extend_instance(e: &Env) {
     e.storage()
         .instance()
         .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
+fn replace_owner(e: &Env, new_owner: &Address) {
+    e.storage()
+        .instance()
+        .remove(&ownable::OwnableStorageKey::Owner);
+    e.storage()
+        .instance()
+        .remove(&ownable::OwnableStorageKey::PendingOwner);
+    ownable::set_owner(e, new_owner);
 }
 
 fn check_room(e: &Env, amount: i128) -> Result<(), TokenError> {
@@ -285,20 +297,16 @@ impl NdiToken {
     }
 
     /// First step of the two-step admin transfer. Owner only. Stores the
-    /// proposed admin in temporary storage (short-lived until accepted) and
-    /// emits `AdminProposed`.
+    /// proposed admin in instance storage and emits `AdminProposed`.
     #[only_owner]
     pub fn propose_admin(e: &Env, new_admin: Address) {
-        let current = ownable::get_owner(e);
-        e.storage().temporary().set(&DataKey::PendingAdmin, &new_admin);
-        e.storage().temporary().extend_ttl(
-            &DataKey::PendingAdmin,
-            PERSISTENT_TTL_THRESHOLD,
-            PERSISTENT_TTL_EXTEND_TO,
-        );
+        let current = ownable::get_owner(e).expect("owner not set");
+        e.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
         AdminProposed {
             current_admin: current,
-            pending_admin: new_admin,
+            proposed_admin: new_admin,
         }
         .publish(e);
         extend_instance(e);
@@ -309,13 +317,13 @@ impl NdiToken {
     pub fn accept_admin(e: &Env) {
         let pending: Address = e
             .storage()
-            .temporary()
+            .instance()
             .get(&DataKey::PendingAdmin)
             .expect("no pending admin");
         pending.require_auth();
-        let old_admin = ownable::get_owner(e);
-        e.storage().temporary().remove(&DataKey::PendingAdmin);
-        ownable::set_owner(e, &pending);
+        let old_admin = ownable::get_owner(e).expect("owner not set");
+        e.storage().instance().remove(&DataKey::PendingAdmin);
+        replace_owner(e, &pending);
         AdminChanged {
             old_admin,
             new_admin: pending,
@@ -327,8 +335,8 @@ impl NdiToken {
     /// Directly transfers ownership. Owner only. Emits `AdminChanged`.
     #[only_owner]
     pub fn set_admin(e: &Env, new_admin: Address) {
-        let old_admin = ownable::get_owner(e);
-        ownable::set_owner(e, &new_admin);
+        let old_admin = ownable::get_owner(e).expect("owner not set");
+        replace_owner(e, &new_admin);
         AdminChanged {
             old_admin,
             new_admin,
@@ -413,20 +421,7 @@ impl FungibleBurnable for NdiToken {
 }
 
 #[contractimpl(contracttrait)]
-impl Ownable for NdiToken {
-    /// Transfers ownership directly. Owner only. Emits `AdminChanged`.
-    #[only_owner]
-    fn transfer_ownership(e: &Env, new_owner: Address) {
-        let old_admin = ownable::get_owner(e);
-        ownable::set_owner(e, &new_owner);
-        AdminChanged {
-            old_admin,
-            new_admin: new_owner,
-        }
-        .publish(e);
-        extend_instance(e);
-    }
-}
+impl Ownable for NdiToken {}
 
 #[contractimpl(contracttrait)]
 impl Pausable for NdiToken {
@@ -448,8 +443,11 @@ impl Upgradeable for NdiToken {
     /// Replaces this contract's WASM with `new_wasm_hash` (already uploaded).
     /// Owner only. Emits `Upgraded`.
     #[only_owner]
-    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
-        let admin = ownable::get_owner(e);
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, operator: Address) {
+        let admin = ownable::get_owner(e).expect("owner not set");
+        if operator != admin {
+            panic_with_error!(e, TokenError::Unauthorized);
+        }
         upgradeable::upgrade(e, &new_wasm_hash);
         Upgraded {
             admin,

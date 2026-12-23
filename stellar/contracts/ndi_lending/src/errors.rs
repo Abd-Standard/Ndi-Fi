@@ -34,4 +34,8 @@ pub enum LendingError {
     InvalidCap = 11,
     /// Arithmetic overflow.
     MathOverflow = 12,
+    /// `accept_admin` called without a pending admin proposal.
+    NoPendingAdmin = 13,
+    /// Operator is not the current owner.
+    Unauthorized = 14,
 }

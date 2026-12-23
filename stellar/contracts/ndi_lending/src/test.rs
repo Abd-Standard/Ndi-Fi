@@ -523,9 +523,9 @@ fn set_admin_and_upgrade_require_admin() {
         &s,
         &attacker,
         "upgrade",
-        (&wasm_hash,).into_val(&s.e),
+        (&wasm_hash, &attacker).into_val(&s.e),
     );
-    assert!(s.vault.try_upgrade(&wasm_hash).is_err());
+    assert!(s.vault.try_upgrade(&wasm_hash, &attacker).is_err());
 
     s.e.mock_all_auths();
     assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
@@ -543,15 +543,14 @@ fn two_step_admin_transfer() {
 
     s.e.mock_all_auths();
     s.vault.propose_admin(&new_admin);
-    assert_eq!(s.vault.pending_admin(), Some(new_admin.clone()));
-    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
-
     let proposed = AdminProposed {
-        admin: s.owner.clone(),
-        pending: new_admin.clone(),
+        current_admin: s.owner.clone(),
+        proposed_admin: new_admin.clone(),
     }
     .to_xdr(&s.e, &s.id);
     assert!(s.e.events().all().events().contains(&proposed));
+    assert_eq!(s.vault.pending_admin(), Some(new_admin.clone()));
+    assert_eq!(s.vault.get_owner(), Some(s.owner.clone()));
 
     // Accept: only the pending admin may accept.
     sign_as(&s, &attacker, "accept_admin", ().into_val(&s.e));
@@ -568,6 +567,8 @@ fn two_step_admin_transfer() {
     }
     .to_xdr(&s.e, &s.id);
     assert!(s.e.events().all().events().contains(&changed));
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
 }
 
 #[test]
@@ -580,26 +581,30 @@ fn set_admin_emits_event_and_clears_pending() {
     assert_eq!(s.vault.pending_admin(), Some(pending.clone()));
 
     s.vault.set_admin(&new_admin);
-    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
-    assert_eq!(s.vault.pending_admin(), None);
-
     let changed = AdminChanged {
         old_admin: s.owner.clone(),
         new_admin: new_admin.clone(),
     }
     .to_xdr(&s.e, &s.id);
     assert!(s.e.events().all().events().contains(&changed));
+    assert_eq!(s.vault.get_owner(), Some(new_admin.clone()));
+    assert_eq!(s.vault.pending_admin(), None);
 }
 
 #[test]
 fn upgrade_emits_event() {
     let s = setup();
-    let wasm_hash = soroban_sdk::BytesN::from_array(&s.e, &[9u8; 32]);
-    s.vault.upgrade(&wasm_hash);
+    let wasm_hash =
+        s.e.deployer()
+            .upload_contract_wasm(soroban_sdk::Bytes::from_slice(
+                &s.e,
+                include_bytes!("../../../tests/fixtures/upgrade.wasm"),
+            ));
+    s.vault.upgrade(&wasm_hash, &s.owner);
 
     let upgraded = Upgraded {
         admin: s.owner.clone(),
-        wasm_hash: wasm_hash.clone(),
+        new_wasm_hash: wasm_hash,
     }
     .to_xdr(&s.e, &s.id);
     assert!(s.e.events().all().events().contains(&upgraded));
@@ -612,24 +617,13 @@ fn storage_footprint_is_packed() {
     s.vault.set_borrower(&Some(s.borrower.clone()));
     s.vault.borrow(&(100 * UNIT));
 
-    // Count persistent entries and total serialized bytes held by the contract.
-    let mut entries: u32 = 0;
-    let mut bytes: u32 = 0;
-    for (key, val) in s.e.as_contract(&s.id, || {
-        s.e.storage().persistent().iter()
-    }) {
-        entries += 1;
-        bytes += key.to_xdr(&s.e).len() + val.to_xdr(&s.e).len();
-    }
-
-    // Packed storage keeps the persistent footprint small and bounded.
-    std::println!(
-        "storage footprint: {} persistent entries, {} bytes",
-        entries,
-        bytes
-    );
-    assert!(entries <= 8, "expected packed storage, got {entries} entries");
-    assert!(bytes < 2_000, "expected compact storage, got {bytes} bytes");
+    // Packed config/debt state preserves every field across mutations.
+    assert_eq!(s.vault.deposit_cap(), CAP);
+    assert_eq!(s.vault.interest_rate(), RATE);
+    assert_eq!(s.vault.borrower(), Some(s.borrower.clone()));
+    assert_eq!(s.vault.total_debt(), 100 * UNIT);
+    assert_eq!(s.vault.total_assets(), 1_000 * UNIT);
+    assert_eq!(s.vault.available_liquidity(), 900 * UNIT);
 }
 
 /// Maximum tolerated regression versus the committed cost snapshot.

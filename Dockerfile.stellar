@@ -26,7 +26,7 @@ RUN rustc --version && \
     cargo --version
 
 # Install stellar-cli with pinned version
-ENV STELLAR_CLI_VERSION=22.0.0
+ENV STELLAR_CLI_VERSION=28.1.0
 RUN cargo install stellar-cli --version $STELLAR_CLI_VERSION
 
 # Verify stellar-cli installation
